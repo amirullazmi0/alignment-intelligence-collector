@@ -139,3 +139,18 @@ async def test_incremental_reads_only_the_first_pages() -> None:
         )
         await client.discover(("uu",), (), wanted=100)
     assert requested == ["1", "2"]
+
+
+def test_detail_page_carries_the_official_title_number_and_year() -> None:
+    detail = parse_detail_page(
+        _fixture("perbagi_15_2026.html"), f"{BASE}/id/perbagi-no-15-tahun-2026"
+    )
+    assert detail.title == (
+        "Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026 Tentang "
+        "Penyelenggaraan Satuan Pelayanan Pemenuhan Gizi"
+    )
+    assert detail.title_type == "Peraturan Badan Gizi Nasional"
+    assert (detail.number, detail.year) == ("15", 2026)
+    assert detail.status == "Berlaku"
+    assert detail.issuer == "BADAN GIZI NASIONAL"
+    assert detail.pdf_urls

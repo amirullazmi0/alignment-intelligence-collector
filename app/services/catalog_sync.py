@@ -31,6 +31,7 @@ from ..clients.parsing import ParseError
 from ..clients.pdf import PdfDownloader, PdfDownloadError
 from ..clients.peraturan_go_id import (
     CATALOGUES,
+    SOURCE_ID_PREFIX,
     SOURCE_NAME,
     PeraturanGoIdClient,
     PeraturanGoIdRequestError,
@@ -98,6 +99,32 @@ def listed_regulation(
         page_url=page_url,
         pdf_url=pdf_url,
     )
+
+
+#: Slug of a peraturan.go.id detail page: "<jenis>-no-<nomor>-tahun-<tahun>".
+REGULATION_SLUG = re.compile(
+    r"^[a-z0-9]+(?:-[a-z0-9]+)*-no-[0-9a-z.+]+(?:-[0-9a-z.+]+)*-tahun-\d{4}$"
+)
+
+
+def catalogue_for_slug(slug: str) -> str:
+    """Catalogue of a detail slug: a known list ("pp"), any Permen, or "lain"."""
+    prefix = slug.split("-no-", 1)[0]
+    if prefix in CATALOGUES:
+        return prefix
+    if prefix.startswith("permen"):
+        return "permen"
+    return "lain"
+
+
+@dataclass(frozen=True, slots=True)
+class AddResult:
+    """Outcome of adding one regulation by its peraturan.go.id page."""
+
+    slug: str
+    outcome: str
+    title: str | None = None
+    detail: str | None = None
 
 
 def regulation_document(regulation: Regulation) -> SourceDocument:
@@ -374,6 +401,103 @@ class CatalogSync:
             async with self._downloader_factory() as downloader:
                 for regulation in pending:
                     await self._ingest_one(regulation, alignment, downloader, report)
+
+    async def add_regulations(self, slugs: list[str], *, apply: bool) -> list[AddResult]:
+        """Add regulations by their peraturan.go.id slug and send their text now.
+
+        For rules a test or a user needs that the catalogue has not reached yet
+        (a Permen or a Peraturan Badan behind the national queue). The detail page
+        gives the official title, number, year, status, relations and PDF; the row
+        is stored like a listed one and its text goes through the same path as
+        ingest_text. Without apply only the pages are read.
+        """
+        results: list[AddResult] = []
+        ready: list[tuple[str, str]] = []
+        async with self._pgo_factory() as pgo:
+            for slug in slugs:
+                if not REGULATION_SLUG.match(slug):
+                    results.append(AddResult(slug, "ditolak", detail="slug tidak dikenal"))
+                    continue
+                source_id = f"{SOURCE_ID_PREFIX}{slug}"
+                try:
+                    detail = await pgo.fetch_detail_page(source_id)
+                except (*SOURCE_ERRORS, ParseError) as error:
+                    results.append(AddResult(slug, "tidak terbaca", detail=str(error)[:200]))
+                    continue
+                if not detail.title or not detail.number or not detail.year:
+                    # peraturan.go.id redirects unknown slugs to its home page.
+                    results.append(AddResult(slug, "tidak ditemukan"))
+                    continue
+                existing = await self._catalog.get(source_id)
+                # A page that lost its PDF link keeps the one already known.
+                pdf = best_pdf(detail.pdf_urls) or (existing.pdf_url if existing else None)
+                if not apply:
+                    outcome = "siap ditambah" if pdf else "tanpa PDF"
+                    results.append(AddResult(slug, outcome, detail.title))
+                    continue
+                catalogue = catalogue_for_slug(slug)
+                await self._catalog.upsert_listing(
+                    [
+                        ListedRegulation(
+                            source_id=source_id,
+                            catalogue=catalogue,
+                            title=detail.title,
+                            law_type=CATALOGUES.get(catalogue) or detail.title_type or catalogue,
+                            law_number=detail.number,
+                            law_year=detail.year,
+                            issuer=detail.issuer,
+                            page_url=pgo.page_url(source_id),
+                            pdf_url=pdf,
+                        )
+                    ]
+                )
+                relations = [{"kind": r.kind, "target": r.target} for r in detail.relations]
+                await self._catalog.apply_detail(
+                    source_id,
+                    status=detail.status,
+                    issuer=detail.issuer,
+                    relations=relations,
+                    pdf_url=pdf,
+                    fingerprint=regulation_fingerprint(
+                        pdf, detail.status, detail.title, detail.relations
+                    ),
+                )
+                ready.append((slug, detail.title))
+        if not ready:
+            return results
+        async with (
+            self._text_lock,
+            self._alignment_factory() as alignment,
+            self._downloader_factory() as downloader,
+        ):
+            for slug, title in ready:
+                regulation = await self._catalog.get(f"{SOURCE_ID_PREFIX}{slug}")
+                if regulation is None:
+                    results.append(AddResult(slug, "gagal", title, "baris katalog hilang"))
+                    continue
+                outcome = "sudah ada"
+                if regulation.text_status not in {"REGISTERED", "DUPLICATE"}:
+                    report = JobReport(job="tambah", started_at=datetime.now(UTC).isoformat())
+                    await self._ingest_one(regulation, alignment, downloader, report)
+                    outcome = next(iter(report.counts), "gagal")
+                if outcome in {"sudah ada", "duplicate"}:
+                    # Already in Alignment: (re)send status and relations. The
+                    # PATCH is idempotent, so a push that failed before is caught up.
+                    try:
+                        document_id = await alignment.update_external(
+                            regulation.page_url,
+                            effective_status=regulation.status,
+                            relations=regulation.relations,
+                        )
+                    except (RetryableUploadError, PermanentUploadError, httpx.HTTPError) as error:
+                        results.append(AddResult(slug, "gagal", title, str(error)[:200]))
+                        continue
+                    if document_id is None:
+                        outcome = "tidak di Alignment"
+                    elif outcome == "sudah ada":
+                        outcome = "diperbarui"
+                results.append(AddResult(slug, outcome, title))
+        return results
 
     async def _ingest_one(
         self,

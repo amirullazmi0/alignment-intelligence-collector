@@ -63,6 +63,9 @@ class MemoryCatalog(CatalogStore):
         self.listed.extend(new)
         return len(new)
 
+    async def get(self, source_id: str) -> Regulation | None:
+        return self.rows.get(source_id)
+
     async def due_for_detail(self, limit: int) -> list[Regulation]:
         return list(self.rows.values())[:limit]
 
@@ -418,6 +421,145 @@ async def test_manual_trigger_and_sweep_wait_for_the_lock() -> None:
     assert (await sweep).error != "dilewati: job katalog lain masih berjalan"
 
 
+async def test_add_regulations_reads_pages_without_apply() -> None:
+    html = _fixture("perbagi_15_2026.html")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/id/perbagi-no-15-tahun-2026":
+            return httpx.Response(200, text=html)
+        return httpx.Response(200, text="<html><body>beranda</body></html>")
+
+    catalog = MemoryCatalog()
+    results = await _sync(catalog, httpx.MockTransport(handler)).add_regulations(
+        ["perbagi-no-15-tahun-2026", "inpres-no-7-tahun-2025"], apply=False
+    )
+    assert [(r.slug, r.outcome) for r in results] == [
+        ("perbagi-no-15-tahun-2026", "siap ditambah"),
+        ("inpres-no-7-tahun-2025", "tidak ditemukan"),
+    ]
+    assert results[0].title is not None and results[0].title.startswith(
+        "Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026"
+    )
+    assert catalog.listed == [] and catalog.details == []
+
+
+async def test_add_regulations_stores_and_sends_with_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("app.clients.pdf._validate_public_https_url", allow)
+    html = _fixture("perbagi_15_2026.html")
+    registered: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/id/perbagi-no-15-tahun-2026":
+            return httpx.Response(200, text=html)
+        if request.url.path.startswith("/files/"):
+            return httpx.Response(
+                200, content=b"%PDF-1.7 x", headers={"content-type": "application/pdf"}
+            )
+        if request.url.path.endswith("/v1/auth/login"):
+            return httpx.Response(200, json={"data": {"accessToken": "token"}})
+        registered.append(json.loads(request.content))
+        return httpx.Response(201, json={"data": {"documentId": "doc-bgn"}})
+
+    class Stored(MemoryCatalog):
+        async def upsert_listing(self, items: Sequence[ListedRegulation]) -> int:
+            for item in items:
+                self.rows[item.source_id] = _regulation(
+                    source_id=item.source_id,
+                    catalogue=item.catalogue,
+                    title=item.title,
+                    law_type=item.law_type,
+                    law_number=item.law_number,
+                    law_year=item.law_year,
+                    issuer=item.issuer,
+                    page_url=item.page_url,
+                    pdf_url=item.pdf_url,
+                    text_status="PENDING",
+                    alignment_document_id=None,
+                )
+            return await super().upsert_listing(items)
+
+        async def get(self, source_id: str) -> Regulation | None:
+            return self.rows.get(source_id)
+
+    catalog = Stored()
+    results = await _sync(catalog, httpx.MockTransport(handler), tmp_path=tmp_path).add_regulations(
+        ["perbagi-no-15-tahun-2026"], apply=True
+    )
+    assert [(r.slug, r.outcome) for r in results] == [("perbagi-no-15-tahun-2026", "registered")]
+    listed = catalog.listed[0]
+    assert (listed.catalogue, listed.law_type, listed.law_number, listed.law_year) == (
+        "lain",
+        "Peraturan Badan Gizi Nasional",
+        "15",
+        2026,
+    )
+    assert catalog.details[0]["status"] == "Berlaku"
+    assert catalog.marks == [("pgo:perbagi-no-15-tahun-2026", "REGISTERED", "doc-bgn")]
+    assert registered[0]["sourceUrl"] == f"{BASE}/id/perbagi-no-15-tahun-2026"
+
+
+async def test_add_regulations_pushes_a_status_change_of_a_registered_rule() -> None:
+    html = _fixture("perbagi_15_2026.html")
+    patched: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/id/perbagi-no-15-tahun-2026":
+            return httpx.Response(200, text=html)
+        if request.url.path.endswith("/v1/auth/login"):
+            return httpx.Response(200, json={"data": {"accessToken": "token"}})
+        if request.method == "PATCH":
+            patched.append(json.loads(request.content))
+            return httpx.Response(200, json={"data": {"documentId": "doc-bgn"}})
+        raise AssertionError(f"tak terduga: {request.method} {request.url}")
+
+    source_id = "pgo:perbagi-no-15-tahun-2026"
+
+    class Known(MemoryCatalog):
+        async def get(self, source_id: str) -> Regulation | None:
+            return self.rows.get(source_id)
+
+    catalog = Known(
+        [
+            _regulation(
+                source_id=source_id,
+                page_url=f"{BASE}/id/perbagi-no-15-tahun-2026",
+                pdf_url=f"{BASE}/files/lama.pdf",
+                status="Berlaku",
+            )
+        ]
+    )
+    catalog.next_changes = [("status", "Dicabut", "Berlaku")]
+    results = await _sync(catalog, httpx.MockTransport(handler)).add_regulations(
+        ["perbagi-no-15-tahun-2026"], apply=True
+    )
+    assert [r.outcome for r in results] == ["diperbarui"]
+    assert patched and patched[0]["sourceUrl"] == f"{BASE}/id/perbagi-no-15-tahun-2026"
+
+
+async def test_add_regulations_keeps_the_known_pdf_when_the_page_has_none() -> None:
+    html = _fixture("perbagi_15_2026.html").replace(".pdf", ".tidak")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=html)
+
+    source_id = "pgo:perbagi-no-15-tahun-2026"
+
+    class Known(MemoryCatalog):
+        async def get(self, source_id: str) -> Regulation | None:
+            return self.rows.get(source_id)
+
+    catalog = Known([_regulation(source_id=source_id, pdf_url=f"{BASE}/files/lama.pdf")])
+    results = await _sync(catalog, httpx.MockTransport(handler)).add_regulations(
+        ["perbagi-no-15-tahun-2026"], apply=False
+    )
+    assert [r.outcome for r in results] == ["siap ditambah"]
+
+
 def test_regulation_document_carries_the_official_metadata() -> None:
     document = regulation_document(_regulation())
     assert document.source_url == f"{BASE}/id/uu-no-13-tahun-2003"
@@ -469,3 +611,20 @@ async def test_ingest_text_only_fills_alignment_queue_up_to_target(
     assert report.error is None
     assert len(sent) == expected_sent
     assert report.counts["queueBefore"] == waiting
+
+
+def test_detail_title_fallback_only_takes_the_rule_itself() -> None:
+    from app.clients.peraturan_go_id import parse_detail_page
+
+    # Without the h1, a related rule's title further down must not be picked.
+    related = (
+        "<p>Peraturan Badan Gizi Nasional Nomor 20 Tahun 2026 Tentang Perubahan atas "
+        "Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026</p>"
+    )
+    html = _fixture("perbagi_15_2026.html").replace("<h1", "<div").replace("</h1>", "</div>")
+    # The related rule comes first in the body, before the rule's own title.
+    body_open = html.index(">", html.index("<body")) + 1
+    html = html[:body_open] + related + html[body_open:]
+    detail = parse_detail_page(html, f"{BASE}/id/perbagi-no-15-tahun-2026")
+    assert detail.title is not None
+    assert detail.title.startswith("Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026 Tentang")

@@ -76,6 +76,12 @@ class DetailPage:
     issuer: str | None
     pdf_urls: tuple[str, ...]
     relations: tuple[Relation, ...]
+    #: Full official title ("Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026 Tentang ...").
+    title: str | None = None
+    #: Type as written in that title ("Peraturan Badan Gizi Nasional").
+    title_type: str | None = None
+    number: str | None = None
+    year: int | None = None
 
 
 KnownFn = Callable[[str], Awaitable[bool]]
@@ -196,7 +202,12 @@ def parse_list_page(
     return items
 
 
-_FIELD_LABELS = ("Jenis/Bentuk Peraturan", "Pemrakarsa", "Status")
+_FIELD_LABELS = ("Jenis/Bentuk Peraturan", "Pemrakarsa", "Status", "Nomor", "Tahun")
+_TITLE = re.compile(
+    r"^(?!Tentang\b)(?P<type>.+?)\s+Nomor\s+(?P<number>\S+)\s+Tahun\s+(?P<year>\d{4})"
+    r"\s+Tentang\s+\S",
+    re.I,
+)
 _RELATION_HEADER = re.compile(r"^(.+?)\s*:$")
 _RELATION_TARGET = re.compile(r"^(.+?\bNomor\s+\S+\s+Tahun\s+\d{4})$")
 
@@ -206,6 +217,8 @@ def parse_detail_page(html: str, page_url: str) -> DetailPage:
     tree = HTMLParser(html)
     for node in tree.css("script, style"):
         node.decompose()
+    h1 = tree.css_first("h1")
+    h1_text = " ".join(h1.text().split()) if h1 is not None else ""
     lines = [
         " ".join(t.split())
         for t in (tree.body.text(separator="\n") if tree.body else "").split("\n")
@@ -240,11 +253,36 @@ def parse_detail_page(html: str, page_url: str) -> DetailPage:
             if (a.attributes.get("href") or "").startswith("/files")
         )
     )
+    # The page heading is the regulation itself; related rules further down the
+    # page have the same shape, so the body is only a fallback.
+    year = fields.get("Tahun", "")
+
+    def is_own_title(line: str) -> bool:
+        # The rule's own number and year sit right after its type; a related
+        # rule that amends "... Nomor 15 Tahun 2026" has them further on.
+        found = _TITLE.match(line)
+        if found is None:
+            return False
+        return (found.group("number"), found.group("year")) == (fields.get("Nomor"), year)
+
+    heading = (
+        h1_text
+        if _TITLE.match(h1_text)
+        else next(
+            # Fallback: only a line naming this rule's own number and year.
+            (line for line in lines if is_own_title(line)),
+            None,
+        )
+    )
     return DetailPage(
         status=fields.get("Status"),
         issuer=fields.get("Pemrakarsa"),
         pdf_urls=pdfs,
         relations=tuple(relations),
+        title=heading,
+        title_type=match.group("type") if heading and (match := _TITLE.match(heading)) else None,
+        number=fields.get("Nomor"),
+        year=int(year) if year.isdigit() else None,
     )
 
 
