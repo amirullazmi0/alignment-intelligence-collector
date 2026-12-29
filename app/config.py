@@ -61,6 +61,22 @@ class CollectorSettings(BaseSettings):
     #: few minutes and tops the queue up to this, so it goes as fast as Alignment can
     #: process and never floods it. 0 falls back to PGO_TEXT_PER_HOUR per run.
     pgo_queue_target: int = Field(default=10, ge=0, le=200, validation_alias="PGO_QUEUE_TARGET")
+    #: Batas waktu satu job katalog (detik). Job yang menggantung dihentikan supaya
+    #: tidak memegang kunci selamanya: sapuan malam pernah menahan refresh_details
+    #: lebih dari 28 jam sehingga teks berhenti dikirim ke Alignment.
+    pgo_job_timeout_seconds: float = Field(
+        default=900, gt=0, le=86400, validation_alias="PGO_JOB_TIMEOUT_SECONDS"
+    )
+    #: Batas waktu satu peraturan di ingest_text (unduh PDF + daftar ke Alignment).
+    #: PDF yang menggantung ditandai RETRY supaya tidak menahan batch berikutnya.
+    pgo_item_timeout_seconds: float = Field(
+        default=300, gt=0, le=3600, validation_alias="PGO_ITEM_TIMEOUT_SECONDS"
+    )
+    #: Batas waktu sapuan malam (detik); checkpoint per halaman membuat sapuan
+    #: berikutnya melanjutkan dari halaman terakhir.
+    pgo_sweep_timeout_seconds: float = Field(
+        default=10800, gt=0, le=86400, validation_alias="PGO_SWEEP_TIMEOUT_SECONDS"
+    )
     #: Halaman daftar per jenis yang dibaca sapuan malam (seluruh katalog ±1.100 halaman per jenis).
     pgo_sweep_max_pages: int = Field(
         default=1200, ge=1, le=5000, validation_alias="PGO_SWEEP_MAX_PAGES"
@@ -125,6 +141,12 @@ class CollectorSettings(BaseSettings):
             raise ValueError("PASAL_API_BASE_URL wajib menggunakan HTTPS")
         if pasal_host != "pasal.id" and not pasal_host.endswith(".pasal.id"):
             raise ValueError("PASAL_API_BASE_URL harus menggunakan domain pasal.id")
+        if self.pgo_item_timeout_seconds >= self.pgo_job_timeout_seconds:
+            # Batas per peraturan harus habis lebih dulu supaya PDF yang menggantung
+            # ditandai RETRY sebelum job dihentikan.
+            raise ValueError(
+                "PGO_ITEM_TIMEOUT_SECONDS harus lebih kecil dari PGO_JOB_TIMEOUT_SECONDS"
+            )
         return self
 
     @field_validator("log_level")

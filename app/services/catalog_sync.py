@@ -180,8 +180,12 @@ class CatalogSync:
     def busy(self) -> bool:
         return self._lock.locked()
 
-    async def run(self, job: str) -> JobReport:
-        """Run one job under the shared lock and keep its report."""
+    async def run(self, job: str, *, wait: bool = False) -> JobReport:
+        """Run one job under the shared lock and keep its report.
+
+        A scheduled run is skipped when another job holds the lock (wait=False);
+        the nightly sweep and manual triggers (wait=True) wait for it instead.
+        """
         jobs: dict[str, Callable[[JobReport], Awaitable[None]]] = {
             "sync_new": self._sync_new,
             "sweep": self._sweep,
@@ -190,12 +194,36 @@ class CatalogSync:
         }
         if job not in jobs:
             raise ValueError(f"job tidak dikenal: {job}")
-        async with self._text_lock if job == "ingest_text" else self._lock:
+        lock = self._text_lock if job == "ingest_text" else self._lock
+        if lock.locked() and not wait and job != "sweep":
+            # Jangan antre di belakang job lain: menunggu di sini membuat
+            # APScheduler (max_instances=1) melewati jadwal berikutnya tanpa jejak.
+            # Report job yang sedang aktif tidak ditimpa.
+            report = JobReport(job=job, started_at=datetime.now(UTC).isoformat())
+            report.error = "dilewati: job katalog lain masih berjalan"
+            report.finished_at = report.started_at
+            LOGGER.warning("Job katalog %s dilewati: job lain masih berjalan", job)
+            return report
+        async with lock:
             report = JobReport(job=job, started_at=datetime.now(UTC).isoformat())
             self.reports[job] = report
             started = time.perf_counter()
+            limit = (
+                self._settings.pgo_sweep_timeout_seconds
+                if job == "sweep"
+                else self._settings.pgo_job_timeout_seconds
+            )
+            deadline = asyncio.timeout(limit)
             try:
-                await jobs[job](report)
+                async with deadline:
+                    await jobs[job](report)
+            except TimeoutError as error:
+                if deadline.expired():
+                    report.error = f"TimeoutError: job {job} melewati batas {limit:.0f} detik"
+                    LOGGER.error("Job katalog %s dihentikan: lewat %.0f detik", job, limit)
+                else:
+                    report.error = f"TimeoutError: {error}"[:500]
+                    LOGGER.exception("Job katalog %s gagal", job)
             except Exception as error:
                 report.error = f"{type(error).__name__}: {error}"[:500]
                 LOGGER.exception("Job katalog %s gagal", job)
@@ -362,16 +390,31 @@ class CatalogSync:
             count("noPdf")
             return
         downloaded = None
+        item_deadline = asyncio.timeout(self._settings.pgo_item_timeout_seconds)
         try:
-            downloaded = await downloader.download(
-                regulation.pdf_url, f"{regulation.source_id.removeprefix('pgo:')}.pdf"
+            async with item_deadline:
+                downloaded = await downloader.download(
+                    regulation.pdf_url, f"{regulation.source_id.removeprefix('pgo:')}.pdf"
+                )
+                result = await alignment.register_external(
+                    regulation_document(regulation),
+                    regulation.pdf_url,
+                    downloaded.sha256,
+                    relations=regulation.relations,
+                )
+        except TimeoutError as error:
+            if not item_deadline.expired():
+                raise
+            await self._catalog.mark_text(
+                regulation.source_id,
+                "RETRY",
+                error=f"lewat {self._settings.pgo_item_timeout_seconds:.0f} detik",
             )
-            result = await alignment.register_external(
-                regulation_document(regulation),
-                regulation.pdf_url,
-                downloaded.sha256,
-                relations=regulation.relations,
+            count("retry")
+            LOGGER.warning(
+                "Teks %s dihentikan: lewat batas waktu (%s)", regulation.source_id, error
             )
+            return
         except httpx.HTTPStatusError as error:
             code = error.response.status_code
             retry = code in {403, 429} or code >= 500

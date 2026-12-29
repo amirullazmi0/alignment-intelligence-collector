@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -115,6 +116,7 @@ def _sync(
     *,
     state: StateStore | None = None,
     tmp_path: Path | None = None,
+    settings: CollectorSettings | None = None,
 ) -> CatalogSync:
     client = httpx.AsyncClient(transport=handler, follow_redirects=True)
 
@@ -128,7 +130,7 @@ def _sync(
         return PdfDownloader(5, 1024, client, tmp_path or Path("."))
 
     return CatalogSync(
-        _settings(),
+        settings or _settings(),
         catalog,
         state or MemoryCheckpoints(),
         pgo_factory=pgo,
@@ -283,6 +285,137 @@ async def test_a_failing_job_reports_its_error_and_releases_the_lock() -> None:
     report = await sync.run("refresh_details")
     assert report.error == "RuntimeError: db down"
     assert not sync.busy
+
+
+async def test_a_hanging_job_is_stopped_and_releases_the_lock() -> None:
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=EMPTY)
+
+    class Hanging(MemoryCatalog):
+        async def due_for_detail(self, limit: int) -> list[Regulation]:
+            await asyncio.sleep(3600)
+            return []
+
+    sync = _sync(
+        Hanging(),
+        httpx.MockTransport(handler),
+        settings=_settings(PGO_JOB_TIMEOUT_SECONDS=0.05, PGO_ITEM_TIMEOUT_SECONDS=0.01),
+    )
+    report = await sync.run("refresh_details")
+    assert report.error is not None and report.error.startswith("TimeoutError")
+    assert report.finished_at is not None
+    assert not sync.busy
+
+
+async def test_a_job_is_skipped_instead_of_waiting_behind_another() -> None:
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=EMPTY)
+
+    started = asyncio.Event()
+
+    class Slow(MemoryCatalog):
+        async def due_for_detail(self, limit: int) -> list[Regulation]:
+            if not started.is_set():  # hanya panggilan pertama yang menggantung
+                started.set()
+                await asyncio.sleep(3600)
+            return []
+
+    sync = _sync(
+        Slow(),
+        httpx.MockTransport(handler),
+        settings=_settings(PGO_JOB_TIMEOUT_SECONDS=1, PGO_ITEM_TIMEOUT_SECONDS=0.5),
+    )
+    first = asyncio.create_task(sync.run("refresh_details"))
+    await started.wait()
+    skipped = await sync.run("sync_new")
+    assert skipped.error == "dilewati: job katalog lain masih berjalan"
+    # Report job yang sedang berjalan tidak ditimpa report "dilewati".
+    assert "sync_new" not in sync.reports
+    assert (await first).error is not None
+    # Setelah job yang menggantung dihentikan, job berikutnya jalan normal.
+    assert (await sync.run("refresh_details")).error is None
+
+
+async def test_a_hanging_pdf_is_marked_retry_and_the_batch_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("app.clients.pdf._validate_public_https_url", allow)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/stuck.pdf"):
+            await asyncio.sleep(3600)
+        if request.url.path.startswith("/files/"):
+            return httpx.Response(
+                200, content=b"%PDF-1.7 x", headers={"content-type": "application/pdf"}
+            )
+        if request.url.path.endswith("/v1/auth/login"):
+            return httpx.Response(200, json={"data": {"accessToken": "token"}})
+        if request.url.path.endswith("/v1/documents/external/queue"):
+            return httpx.Response(200, json={"data": {"pending": 0, "processing": 0}})
+        return httpx.Response(201, json={"data": {"documentId": "doc-2"}})
+
+    catalog = MemoryCatalog(
+        [
+            _regulation(
+                source_id="pgo:uu-no-1-tahun-2025",
+                pdf_url=f"{BASE}/files/stuck.pdf",
+                text_status="PENDING",
+            ),
+            _regulation(
+                source_id="pgo:uu-no-2-tahun-2025",
+                pdf_url=f"{BASE}/files/ok.pdf",
+                text_status="PENDING",
+            ),
+        ]
+    )
+    sync = _sync(
+        catalog,
+        httpx.MockTransport(handler),
+        tmp_path=tmp_path,
+        settings=_settings(PGO_ITEM_TIMEOUT_SECONDS=0.05),
+    )
+    report = await sync.run("ingest_text")
+    assert report.error is None
+    assert catalog.marks == [
+        ("pgo:uu-no-1-tahun-2025", "RETRY", None),
+        ("pgo:uu-no-2-tahun-2025", "REGISTERED", "doc-2"),
+    ]
+
+
+def test_item_timeout_must_be_shorter_than_job_timeout() -> None:
+    with pytest.raises(ValueError, match="PGO_ITEM_TIMEOUT_SECONDS"):
+        _settings(PGO_ITEM_TIMEOUT_SECONDS=900, PGO_JOB_TIMEOUT_SECONDS=900)
+
+
+async def test_manual_trigger_and_sweep_wait_for_the_lock() -> None:
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=EMPTY)
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class Slow(MemoryCatalog):
+        async def due_for_detail(self, limit: int) -> list[Regulation]:
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return []
+
+    sync = _sync(Slow(), httpx.MockTransport(handler))
+    first = asyncio.create_task(sync.run("refresh_details"))
+    await started.wait()
+    waiting = asyncio.create_task(sync.run("refresh_details", wait=True))
+    sweep = asyncio.create_task(sync.run("sweep"))
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert not sweep.done()  # sweep malam tidak dilewati meski tanpa wait=True
+    release.set()
+    assert (await first).error is None
+    assert (await waiting).error is None
+    assert (await sweep).error != "dilewati: job katalog lain masih berjalan"
 
 
 def test_regulation_document_carries_the_official_metadata() -> None:

@@ -80,7 +80,7 @@ async def trigger_sync(_: Guarded, request: Request, job: str) -> dict[str, obje
         )
     sync = get_catalog_sync(request)
     tasks: set[asyncio.Task[Any]] = request.app.state.background_tasks
-    task = asyncio.create_task(sync.run(job))
+    task = asyncio.create_task(sync.run(job, wait=True))
     tasks.add(task)
     task.add_done_callback(tasks.discard)
     return {"job": job, "queued": True, "busy": sync.busy}
