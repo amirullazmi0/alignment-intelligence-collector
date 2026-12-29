@@ -41,7 +41,8 @@ SOURCE_NAME = "peraturan.go.id"
 PAGE_SIZE = 20
 
 #: Catalogue slug -> label read by the hierarchy filter. Only types inside the
-#: Perda-UUD scope are listed; peraturan.go.id has no UUD or TAP MPR list.
+#: collected scope are listed; peraturan.go.id has no UUD list. `perban` is the
+#: list of regulations of non-ministerial agencies (Badan Gizi Nasional, Perpusnas).
 CATALOGUES: dict[str, str] = {
     "uu": "Undang-Undang",
     "perppu": "Peraturan Pemerintah Pengganti Undang-Undang",
@@ -49,10 +50,21 @@ CATALOGUES: dict[str, str] = {
     "perpres": "Peraturan Presiden",
     "permen": "Peraturan Menteri",
     "perda": "Peraturan Daerah",
+    "perban": "Peraturan Badan",
+    "inpres": "Instruksi Presiden",
+    "tapmpr": "Ketetapan MPR",
 }
 #: Types swept when a schedule names none: the national levels, which the
 #: corpus lacks most.
-DEFAULT_CATALOGUES: tuple[str, ...] = ("uu", "perppu", "pp", "perpres")
+DEFAULT_CATALOGUES: tuple[str, ...] = (
+    "uu",
+    "perppu",
+    "pp",
+    "perpres",
+    "inpres",
+    "perban",
+    "tapmpr",
+)
 
 
 class PeraturanGoIdRequestError(RuntimeError):

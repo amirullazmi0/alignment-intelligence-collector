@@ -170,7 +170,7 @@ def _slug_ranks(slug: str) -> frozenset[int]:
         return frozenset({3})
     if slug == "pp":
         return frozenset({4})
-    if slug == "perpres":
+    if slug in {"perpres", "inpres"} or slug.startswith(("perban", "perka")):
         return frozenset({5})
     if slug.startswith("permen") or slug == "pmk":
         return frozenset({5})

@@ -6,14 +6,18 @@ Yang masuk hanya **peraturan** dalam hierarki perundang-undangan:
 2. TAP MPR
 3. UU dan Perppu
 4. Peraturan Pemerintah
-5. Peraturan Presiden dan Peraturan Menteri
+5. Peraturan Presiden, Instruksi Presiden, Peraturan Menteri, dan peraturan badan/lembaga
+   pemerintah (mis. Peraturan Badan Gizi Nasional, Peraturan Kepala BPS, Peraturan BPJS)
 6. Perda Provinsi (termasuk Qanun Aceh)
 7. Perda Kabupaten/Kota (termasuk Qanun kabupaten/kota)
 
+Inpres dan peraturan badan/lembaga ikut karena program Presiden sering dijalankan
+lewat keduanya (Inpres Koperasi Desa Merah Putih, Peraturan Badan Gizi Nasional).
+
 Yang sengaja dibuang: semua bentuk *Keputusan* (Keppres, Kepmen) karena kebanyakan
-berupa penetapan sekali pakai; *Instruksi* dan *Surat Edaran*; peraturan kepala daerah
-(Pergub, Perbup, Perwali); peraturan badan/lembaga (BPJS, OJK, BI, MA, dll.); peraturan
-rektor; dan putusan pengadilan. Aturan ini sama untuk JDIHN dan pasal.id.
+berupa penetapan sekali pakai; *Surat Edaran* dan instruksi selain Inpres; peraturan
+kepala daerah (Pergub, Perbup, Perwali); peraturan BI, OJK, MA, komisi, dewan, direktur,
+sekretaris, dan rektor; dan putusan pengadilan. Aturan ini sama untuk JDIHN dan pasal.id.
 
 Jenis dokumen dibaca dari **awal judul** lebih dulu, karena label jenis dari sumber bisa
 keliru (di pasal.id ada Permenkumham berlabel PP). Kalau judul tidak menyebut jenisnya,
@@ -35,13 +39,15 @@ EXCLUDED = -1
 # "peraturan pemerintah pengganti undang undang" sebelum "peraturan pemerintah", dan
 # "undang undang dasar" sebelum "undang undang". Pola yang dibuang dicoba paling awal.
 _FORMS: tuple[tuple[str, int], ...] = (
-    (r"(?:keputusan|kepmen\w*|keppres|instruksi|inpres|surat edaran|se)\b", EXCLUDED),
+    (r"(?:instruksi presiden|inpres)\b", 5),
+    (r"(?:keputusan|kepmen\w*|keppres|instruksi|surat edaran|se)\b", EXCLUDED),
     (
-        r"(?:peraturan (?:gubernur|bupati|wali ?kota|kepala daerah|rektor|badan|lembaga|"
-        r"kepala|bank indonesia|otoritas|mahkamah|komisi|dewan|direktur|sekretaris)|"
-        r"pergub|perbup|perwal\w*|perka\w*|pojk|pbi|perma|sema|putusan)\b",
+        r"(?:peraturan (?:gubernur|bupati|wali ?kota|kepala daerah|rektor|"
+        r"bank indonesia|otoritas|mahkamah|komisi|dewan|direktur|sekretaris)|"
+        r"pergub|perbup|perwal\w*|perkada\w*|pojk|pbi|perma|sema|putusan)\b",
         EXCLUDED,
     ),
+    (r"(?:peraturan (?:badan|lembaga|kepala)|perban|perka)\b", 5),
     (r"(?:undang undang dasar|uud)\b", 1),
     (r"(?:ketetapan|tap) mpr\w*\b", 2),
     (r"(?:peraturan pemerintah pengganti undang undang|perppu|perpu)\b", 3),

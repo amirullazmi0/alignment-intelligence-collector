@@ -14,7 +14,7 @@ from app.clients.pdf import PdfDownloader
 from app.clients.peraturan_go_id import PeraturanGoIdClient
 from app.config import CollectorSettings
 from app.services.catalog_sync import CHECKPOINT_SOURCE, CatalogSync, regulation_document
-from app.storage.catalog import CatalogStore, ListedRegulation, Regulation
+from app.storage.catalog import CATALOGUE_PRIORITY, CatalogStore, ListedRegulation, Regulation
 from app.storage.state import StateStore
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "peraturan_go_id"
@@ -176,7 +176,7 @@ async def test_sweep_walks_every_page_and_restarts_after_the_end() -> None:
     report = await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state).run("sweep")
 
     assert report.error is None
-    assert report.counts["completed"] == 6
+    assert report.counts["completed"] == len(CATALOGUE_PRIORITY)
     assert state.pages[(CHECKPOINT_SOURCE, "uu")] == 1
 
 

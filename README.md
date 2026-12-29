@@ -87,7 +87,7 @@ diproses lebih dulu; dokumen tingkat nasional lain yang cocok keyword tetap ikut
 universitas/rektor dibuang oleh filter hierarki.
 
 Kandidat diurutkan menurut hierarki UUD 1945, TAP MPR, UU/Perpu, PP,
-Perpres/Keppres/Permen, lalu Perda Provinsi.
+Perpres/Inpres/Permen/peraturan badan, lalu Perda Provinsi.
 
 ### Batasan yang perlu diketahui
 

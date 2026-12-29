@@ -18,7 +18,17 @@ from typing import Any
 from .database import Database
 
 #: Order in which regulations get their text: national levels first.
-CATALOGUE_PRIORITY = ("uu", "perppu", "pp", "perpres", "permen", "perda")
+CATALOGUE_PRIORITY = (
+    "uu",
+    "perppu",
+    "pp",
+    "perpres",
+    "inpres",
+    "tapmpr",
+    "perban",
+    "permen",
+    "perda",
+)
 #: A regulation whose text failed this many times stops being retried.
 MAX_TEXT_ATTEMPTS = 5
 MAX_ERROR = 500

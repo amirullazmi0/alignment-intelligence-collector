@@ -101,13 +101,13 @@ def test_prioritize_national_before_provincial_and_newer_year_first() -> None:
         (_item("Sertifikasi Dosen", law_type="KEPUTUSAN KEMENTERIAN"), None),
         (_item("Data Pokok Pendidikan", law_type="Peraturan Kementerian"), 5),
         (_item("Tunjangan Guru", law_type="KEPUTUSAN MENTERI"), None),
-        # Bukan peraturan tingkat nasional, harus tetap dibuang.
+        # Peraturan lembaga pemerintah nonkementerian kini ikut dikumpulkan.
         (
             _item(
                 "Himpunan Peraturan Kepegawaian",
                 law_type="PERATURAN LEMBAGA PEMERINTAH NON KEMENTERIAN",
             ),
-            None,
+            5,
         ),
         (_item("Izin Pendirian Satuan Pendidikan", law_type="SURAT EDARAN KEMENTERIAN"), None),
         (_item("Peraturan Rektor Kurikulum", law_type="PERATURAN PERGURUAN TINGGI"), None),
@@ -241,9 +241,20 @@ def test_rector_regulations_stay_excluded() -> None:
         ("Keputusan Menteri Kesehatan HK.02.02/Menkes/469/2015", "Peraturan Menteri", None),
         ("Peraturan Walikota Parepare Nomor 26 Tahun 2016", "Peraturan Daerah", None),
         ("Peraturan Gubernur Jawa Barat Nomor 1 Tahun 2024", None, None),
-        ("Peraturan BPJS Kesehatan Nomor 2 Tahun 2024", "PERBAN", None),
-        ("Peraturan Badan Pengawas Obat dan Makanan Nomor 1", None, None),
-        ("Instruksi Presiden Nomor 1 Tahun 2025", None, None),
+        ("Peraturan BPJS Kesehatan Nomor 2 Tahun 2024", "PERBAN", 5),
+        ("Peraturan Otoritas Jasa Keuangan Nomor 1 Tahun 2024", None, None),
+        ("Peraturan Kepala Daerah Nomor 1", None, None),
+        ("Perkada Kabupaten Bogor Nomor 1 Tahun 2024", None, None),
+        ("Perkara Nomor 12/PUU-XXI/2023", None, None),
+        ("Perka BPOM Nomor 7 Tahun 2018", None, 5),
+        ("Keputusan Presiden Nomor 1 Tahun 2025", "Instruksi Presiden", None),
+        ("Instruksi Menteri Dalam Negeri Nomor 1 Tahun 2025", None, None),
+        # Inpres dan peraturan badan/lembaga pemerintah ikut dikumpulkan.
+        ("Instruksi Presiden Nomor 9 Tahun 2025", None, 5),
+        ("Peraturan Badan Pengawas Obat dan Makanan Nomor 1", None, 5),
+        ("Peraturan Badan Gizi Nasional Nomor 15 Tahun 2026", None, 5),
+        ("Peraturan Kepala Badan Pusat Statistik Nomor 3 Tahun 2020", None, 5),
+        ("PEMENUHAN GIZI", "Peraturan Badan", 5),
         # Judul lebih dipercaya daripada label jenis dari sumber.
         ("Peraturan Pemerintah Pengganti Undang-Undang Nomor 17 Tahun 1965", "UU", 3),
         ("Peraturan Menteri Nomor 3 Tahun 2023 tentang Tarif", "Peraturan Pemerintah", 5),
