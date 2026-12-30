@@ -157,12 +157,29 @@ def best_pdf(urls: tuple[str, ...] | list[str]) -> str | None:
     return sorted(urls, key=_pdf_rank)[0] if urls else None
 
 
+def served_page(tree: HTMLParser) -> int | None:
+    """Number of the page the site actually served (the active pagination item)."""
+    node = tree.css_first("li.active a")
+    text = node.text(strip=True) if node is not None else ""
+    return int(text) if text.isdigit() else None
+
+
 def parse_list_page(
-    html: str, base_url: str, catalogue: str
+    html: str, base_url: str, catalogue: str, page: int | None = None
 ) -> list[tuple[SearchItem, str | None]]:
-    """Items of one catalogue page with their PDF link; empty means past the last page."""
+    """Items of one catalogue page with their PDF link; empty means past the last page.
+
+    Past the last page peraturan.go.id serves the last page again instead of an
+    empty one (`/uu?page=32404` shows page 97). With `page` given, a page whose
+    active pagination number is lower counts as past the end; without this the
+    sweep never finished UU and never reached Perban, Permen or Perda (2026-12-30).
+    """
     items: list[tuple[SearchItem, str | None]] = []
     tree = HTMLParser(html)
+    if page is not None:
+        served = served_page(tree)
+        if served is not None and served < page:
+            return []
     for card in tree.css("div.strip"):
         # The year badge also links to "/id/#"; the detail link is the other one.
         link = next(
@@ -360,7 +377,7 @@ class PeraturanGoIdClient:
     ) -> list[tuple[SearchItem, str | None]]:
         """One page of a catalogue list (20 items, newest first); empty past the end."""
         response = await self._get(f"{self._base_url}/{catalogue}", {"page": str(page)})
-        return parse_list_page(response.text, self._base_url, catalogue)
+        return parse_list_page(response.text, self._base_url, catalogue, page)
 
     def page_url(self, source_id: str) -> str:
         return f"{self._base_url}/id/{source_id.removeprefix(SOURCE_ID_PREFIX)}"
@@ -378,7 +395,7 @@ class PeraturanGoIdClient:
         found: list[SearchItem] = []
         for _ in range(2 if incremental else self._max_pages):
             response = await self._get(f"{self._base_url}/{catalogue}", {"page": str(page)})
-            listed = parse_list_page(response.text, self._base_url, catalogue)
+            listed = parse_list_page(response.text, self._base_url, catalogue, page)
             for item, pdf in listed:
                 self._list_pdf[item.source_id] = pdf
             items = [item for item, _ in listed]

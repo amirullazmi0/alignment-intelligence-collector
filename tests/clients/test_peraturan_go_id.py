@@ -42,6 +42,15 @@ def test_list_page_past_the_end_is_empty() -> None:
     assert parse_list_page("<html><body><p>Tidak ada data</p></body></html>", BASE, "uu") == []
 
 
+def test_last_page_served_again_past_the_end_is_empty() -> None:
+    # uu_page2.html is page 2; the site serves it again for any later page.
+    html = _fixture("uu_page2.html")
+    assert parse_list_page(html, BASE, "uu", 2)
+    assert parse_list_page(html, BASE, "uu", 3) == []
+    assert parse_list_page(html, BASE, "uu", 32404) == []
+    assert parse_list_page(html, BASE, "uu")  # no page given: unchanged
+
+
 def test_detail_page_status_issuer_pdfs_and_relations() -> None:
     detail = parse_detail_page(_fixture("uu_13_2003.html"), f"{BASE}/id/uu-no-13-tahun-2003")
     assert detail.status == "Berlaku"
