@@ -304,7 +304,9 @@ class CatalogSync:
         # One page budget for the whole run, shared by all types in priority
         # order: a run stays short, and the next run continues at the checkpoint.
         budget = self._settings.pgo_sweep_max_pages
-        pages = {c: await self._state.get_checkpoint(CHECKPOINT_SOURCE, c) for c in CATALOGUE_PRIORITY}
+        pages = {
+            c: await self._state.get_checkpoint(CHECKPOINT_SOURCE, c) for c in CATALOGUE_PRIORITY
+        }
         if all(page == SWEEP_DONE for page in pages.values()):
             for catalogue in CATALOGUE_PRIORITY:
                 await self._state.set_checkpoint(CHECKPOINT_SOURCE, catalogue, 1)
@@ -322,7 +324,9 @@ class CatalogSync:
                         items, _new = await self._upsert_page(pgo, catalogue, page, report)
                         if items == 0:
                             # Past the last page: done for this cycle.
-                            await self._state.set_checkpoint(CHECKPOINT_SOURCE, catalogue, SWEEP_DONE)
+                            await self._state.set_checkpoint(
+                                CHECKPOINT_SOURCE, catalogue, SWEEP_DONE
+                            )
                             report.counts["completed"] = report.counts.get("completed", 0) + 1
                             break
                         page += 1

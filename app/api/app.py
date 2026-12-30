@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from ..services.catalog_sync import CatalogSync
+from ..services.jdihn_sweep import JdihnSweep
 from ..services.runner import RunBroker, RunExecutor
 from ..services.scheduler import CollectorScheduler
 from ..storage.catalog import CatalogStore
@@ -58,6 +59,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             background.add(task)
             task.add_done_callback(background.discard)
 
+    jdihn_sweep = JdihnSweep(settings, state, catalog)
+    if settings.jdihn_sweep_enabled:
+        scheduler.register_jdihn_sweep(jdihn_sweep)
+
     app.state.database = database
     app.state.state_store = state
     app.state.repository = repository
@@ -66,6 +71,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.scheduler = scheduler
     app.state.catalog = catalog
     app.state.catalog_sync = catalog_sync
+    app.state.jdihn_sweep = jdihn_sweep
     app.state.background_tasks = background
     try:
         yield

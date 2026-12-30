@@ -9,6 +9,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from ..storage.repository import CollectorRepository, Schedule
 from .catalog_sync import CatalogSync
+from .jdihn_sweep import JdihnSweep
 from .runner import RunExecutor
 
 LOGGER = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ CATALOG_JOBS: dict[str, str] = {
     # minute instead of one long nightly run.
     "sweep": "15,35,55 * * * *",
 }
+#: JDIHN id sweep: every 10 minutes, offset from the peraturan.go.id jobs.
+JDIHN_SWEEP_CRON = "2,12,22,32,42,52 * * * *"
 
 
 def build_trigger(cron_expression: str, timezone: str) -> CronTrigger:
@@ -153,6 +156,21 @@ class CollectorScheduler:
                 misfire_grace_time=3600,
             )
         LOGGER.info("Job katalog peraturan.go.id aktif: %s", ", ".join(CATALOG_JOBS))
+
+    def register_jdihn_sweep(
+        self, sweep: JdihnSweep, cron: str = JDIHN_SWEEP_CRON, timezone: str = "Asia/Jakarta"
+    ) -> None:
+        """The JDIHN id sweep (see jdihn_sweep.py); not tied to any schedule row."""
+        self._scheduler.add_job(
+            sweep.run,
+            trigger=build_trigger(cron, timezone),
+            id=f"{CATALOG_JOB_PREFIX}jdihn_sweep",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=3600,
+        )
+        LOGGER.info("Job sapuan JDIHN per ID aktif (%s)", cron)
 
     async def _fire(self, schedule_id: str) -> None:
         schedule = await self._repository.get_schedule(schedule_id)

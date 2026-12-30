@@ -4,6 +4,7 @@ import hashlib
 import logging
 from contextlib import AsyncExitStack
 from typing import Protocol
+from urllib.parse import urlparse
 
 import httpx
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -79,6 +80,15 @@ SOURCE_NETWORK_ERRORS = (
     PasalRequestError,
     PeraturanGoIdRequestError,
 )
+
+
+def is_official_pdf(url: str | None) -> bool:
+    """HTTPS PDF on a government host (*.go.id), allowed as a link by Alignment."""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == "go.id" or host.endswith(".go.id"))
 
 
 def _source_url(item: SearchItem, base_url: str) -> str:
@@ -304,6 +314,16 @@ class CollectorService:
             raise
         return summary
 
+    async def process_document(
+        self,
+        document: SourceDocument,
+        downloader: PdfDownloader,
+        alignment: AlignmentClient,
+        summary: RunSummary,
+    ) -> None:
+        """Download, send to Alignment and record one document (used by the JDIHN sweep)."""
+        await self._process_document(document, downloader, alignment, summary)
+
     async def _process_document(
         self,
         document: SourceDocument,
@@ -336,10 +356,14 @@ class CollectorService:
                 reraise=True,
             ):
                 with attempt:
-                    if document.source_name == PERATURAN_GO_ID_SOURCE_NAME:
-                        # peraturan.go.id is the official, stable source: Alignment keeps
-                        # only the extracted text and links to the PDF there. The download
-                        # above only checked that the file is a real PDF and gave its hash.
+                    if document.source_name == PERATURAN_GO_ID_SOURCE_NAME or is_official_pdf(
+                        document.attachment_url
+                    ):
+                        # An official government PDF (peraturan.go.id, a JDIH site on
+                        # .go.id) stays at its source: Alignment keeps only the extracted
+                        # text and the link, and the public app only lists such linked
+                        # documents. The download above only checked that the file is a
+                        # real PDF and gave its hash.
                         result = await alignment.register_external(
                             document, document.attachment_url, downloaded.sha256
                         )

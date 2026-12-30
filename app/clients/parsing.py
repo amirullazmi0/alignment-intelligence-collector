@@ -263,3 +263,66 @@ def parse_detail_page(
         fingerprint=hashlib.sha256(fingerprint_payload.encode()).hexdigest(),
         institution=search_item.institution,
     )
+
+
+#: <title> of a /doc/<id> page that holds no document (ids that were never used).
+EMPTY_DOC_TITLE = "JDIHN: Jaringan Dokumentasi dan Informasi Hukum Nasional"
+_HEADING = re.compile(
+    r"^(?P<type>.+?)\s+Nomor\s+(?P<number>[A-Za-z0-9./-]+)\s+Tahun\s+(?P<year>\d{4})\b", re.I
+)
+
+
+def _doc_payload(page_html: str, source_id: str) -> Mapping[str, object] | None:
+    for payload in _flight_payloads(html_module.unescape(page_html)):
+        offset = 0
+        while True:
+            extracted = _extract_json_object(payload, '"document":', offset)
+            if extracted is None:
+                break
+            offset = extracted[1]
+            candidate = _as_mapping(extracted[0])
+            if (
+                candidate
+                and str(candidate.get("id")) == source_id
+                and ("canonicalTitle" in candidate or "attachmentUrl" in candidate)
+            ):
+                return candidate
+    return None
+
+
+def parse_doc_page(page_html: str, source_id: str) -> tuple[SearchItem, str | None] | None:
+    """A /doc/<id> page read by id, with its heading ("Peraturan Bupati Nomor 48 Tahun 2016").
+
+    None means the page is the empty JDIHN shell (the id holds no document); a page
+    that is neither raises ParseError, so a change of format stops the sweep instead
+    of being taken for empty ids.
+    """
+    tree = HTMLParser(page_html)
+    title_node = tree.css_first("title")
+    page_title = " ".join((title_node.text() if title_node else "").split())
+    document = _doc_payload(page_html, source_id)
+    if document is None:
+        if page_title == EMPTY_DOC_TITLE:
+            return None
+        raise ParseError(f"Payload dokumen JDIHN {source_id} tidak ditemukan")
+    heading = page_title if _HEADING.match(page_title) else None
+    heading_match = _HEADING.match(page_title) if heading else None
+    title = (
+        _optional_string(document.get("canonicalTitle"))
+        or _optional_string(document.get("title"))
+        or page_title
+    )
+    title = " ".join(title.split())
+    item = SearchItem(
+        source_id=source_id,
+        title=title,
+        document_number=heading,
+        category=_optional_string(document.get("umbrellaType")) or "",
+        subtitle=None,
+        description=None,
+        institution=None,
+        effective_status=_optional_string(document.get("effectiveStatus")),
+        law_type=_optional_string(document.get("type")),
+        law_year=int(heading_match.group("year")) if heading_match else None,
+    )
+    return item, heading

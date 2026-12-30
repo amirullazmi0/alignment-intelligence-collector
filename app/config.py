@@ -97,6 +97,20 @@ class CollectorSettings(BaseSettings):
     )
     http_timeout_seconds: float = Field(default=30.0, gt=0, validation_alias="HTTP_TIMEOUT_SECONDS")
     max_uploads_per_run: int = Field(default=25, gt=0, validation_alias="MAX_UPLOADS_PER_RUN")
+    #: Sapuan JDIHN per ID (jdihn.go.id/doc/<id>), pengganti pencarian per kementerian.
+    jdihn_sweep_enabled: bool = Field(default=True, validation_alias="JDIHN_SWEEP_ENABLED")
+    #: ID yang dibaca satu run (tiap 10 menit); dengan jeda per permintaan ±5 menit.
+    jdihn_sweep_ids_per_run: int = Field(
+        default=150, ge=1, le=2000, validation_alias="JDIHN_SWEEP_IDS_PER_RUN"
+    )
+    #: Sapuan berhenti mendaftarkan PDF selama antrean ingestion Alignment sepanjang ini.
+    jdihn_sweep_queue_target: int = Field(
+        default=20, ge=1, le=500, validation_alias="JDIHN_SWEEP_QUEUE_TARGET"
+    )
+    #: ID pertama yang berisi dokumen (di bawahnya halaman JDIHN kosong).
+    jdihn_sweep_start_id: int = Field(
+        default=995_000, ge=1, validation_alias="JDIHN_SWEEP_START_ID"
+    )
     max_pdf_bytes: int = Field(default=50 * 1024 * 1024, gt=0, validation_alias="MAX_PDF_BYTES")
     collector_internal_token: SecretStr = Field(
         default=SecretStr(""), validation_alias="COLLECTOR_INTERNAL_TOKEN"

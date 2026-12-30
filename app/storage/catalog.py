@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from ..domain.identity import RegulationIdentity
 from .database import Database
 
 #: Order in which regulations get their text: national levels first.
@@ -260,6 +261,30 @@ class CatalogStore:
                 source_id,
                 now,
             )
+
+    async def ingested_identities(self, law_year: int) -> list[RegulationIdentity]:
+        """Regulations of one year whose text is in Alignment (REGISTERED or DUPLICATE).
+
+        Rows still PENDING, RETRY, FAILED or NO_PDF are left out: a JDIHN copy of
+        those is the only way the text reaches Alignment for now.
+        """
+        async with self._db.acquire() as connection:
+            rows = await connection.fetch(
+                """
+                SELECT title, law_type, law_number, law_year FROM regulations
+                WHERE law_year = $1 AND text_status IN ('REGISTERED', 'DUPLICATE')
+                """,
+                law_year,
+            )
+        return [
+            RegulationIdentity(
+                title=row["title"],
+                law_type=row["law_type"],
+                law_number=row["law_number"],
+                law_year=row["law_year"],
+            )
+            for row in rows
+        ]
 
     async def count(self) -> int:
         async with self._db.acquire() as connection:

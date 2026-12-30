@@ -13,7 +13,12 @@ from app.clients.alignment import AlignmentClient
 from app.clients.pdf import PdfDownloader
 from app.clients.peraturan_go_id import PeraturanGoIdClient
 from app.config import CollectorSettings
-from app.services.catalog_sync import CHECKPOINT_SOURCE, SWEEP_DONE, CatalogSync, regulation_document
+from app.services.catalog_sync import (
+    CHECKPOINT_SOURCE,
+    SWEEP_DONE,
+    CatalogSync,
+    regulation_document,
+)
 from app.storage.catalog import CATALOGUE_PRIORITY, CatalogStore, ListedRegulation, Regulation
 from app.storage.state import StateStore
 
@@ -197,22 +202,29 @@ async def test_sweep_page_budget_is_shared_and_later_types_get_their_turn() -> N
         requested.append(f"{request.url.path}?{page}")
         # Every type has 4 pages; the active pagination item names the page served.
         served = min(int(page), 4)
-        return httpx.Response(200, text=page_html.replace('data-page="1">2<', f'data-page="{served - 1}">{served}<'))
+        active = f'data-page="{served - 1}">{served}<'
+        return httpx.Response(200, text=page_html.replace('data-page="1">2<', active))
 
     state = MemoryCheckpoints()
     settings = _settings(PGO_SWEEP_MAX_PAGES=3)
-    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    await _sync(
+        MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings
+    ).run("sweep")
     assert requested == ["/uu?1", "/uu?2", "/uu?3"]  # one budget for the whole run
     assert state.pages[(CHECKPOINT_SOURCE, "uu")] == 4
 
     requested.clear()
-    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    await _sync(
+        MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings
+    ).run("sweep")
     # UU continues at page 4, ends at 5 (served 4), and the next type starts.
     assert requested == ["/uu?4", "/uu?5", "/perppu?1"]
     assert state.pages[(CHECKPOINT_SOURCE, "uu")] == SWEEP_DONE
 
     requested.clear()
-    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    await _sync(
+        MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings
+    ).run("sweep")
     assert requested[0] == "/perppu?2"  # UU is not walked again in this cycle
 
 

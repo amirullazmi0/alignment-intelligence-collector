@@ -190,6 +190,13 @@ class JdihnClient:
                 )
         return prioritized
 
+    def document_url(self, source_id: str) -> str:
+        return f"{self._base_url}/doc/{source_id}"
+
+    async def fetch_document_page(self, source_id: str) -> str:
+        """HTML of /doc/<id>, for the sweep that reads JDIHN by id instead of search."""
+        return await self._get(f"/doc/{source_id}")
+
     async def fetch_detail(
         self,
         item: SearchItem,
