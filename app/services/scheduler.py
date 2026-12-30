@@ -25,7 +25,10 @@ CATALOG_JOBS: dict[str, str] = {
     # Every 5 minutes: tops Alignment's queue up (PGO_QUEUE_TARGET), so a batch
     # follows soon after the previous one is ingested.
     "ingest_text": "*/5 * * * *",
-    "sweep": "30 1 * * *",
+    # Every 20 minutes with a small page budget (PGO_SWEEP_MAX_PAGES for all
+    # types together): the catalogue keeps filling all day at ~3 list pages a
+    # minute instead of one long nightly run.
+    "sweep": "15,35,55 * * * *",
 }
 
 

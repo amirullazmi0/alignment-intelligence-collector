@@ -77,9 +77,10 @@ class CollectorSettings(BaseSettings):
     pgo_sweep_timeout_seconds: float = Field(
         default=10800, gt=0, le=86400, validation_alias="PGO_SWEEP_TIMEOUT_SECONDS"
     )
-    #: Halaman daftar per jenis yang dibaca sapuan malam (seluruh katalog ±1.100 halaman per jenis).
+    #: Halaman daftar yang dibaca satu sapuan (tiap 20 menit), untuk semua jenis
+    #: bersama: 60 halaman = ±180 halaman/jam, ringan bagi peraturan.go.id dan server.
     pgo_sweep_max_pages: int = Field(
-        default=1200, ge=1, le=5000, validation_alias="PGO_SWEEP_MAX_PAGES"
+        default=60, ge=1, le=5000, validation_alias="PGO_SWEEP_MAX_PAGES"
     )
     # Tanpa nilai bawaan: alamat deployment tidak boleh menempel di kode. Default
     # yang menunjuk ke satu lingkungan membuat konfigurasi yang salah lolos diam-diam

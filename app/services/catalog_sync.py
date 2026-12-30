@@ -47,6 +47,10 @@ LOGGER = logging.getLogger(__name__)
 
 #: Checkpoint namespace of the catalogue sweep (separate from schedule runs).
 CHECKPOINT_SOURCE = "PGO_CATALOG"
+#: Checkpoint of a type swept to its end in the current cycle. A new cycle (all
+#: types from page 1) starts only once every type is done, so a type at the
+#: front of the priority list is not re-walked while later types wait.
+SWEEP_DONE = -1
 JOBS = ("sync_new", "sweep", "refresh_details", "ingest_text")
 
 SOURCE_ERRORS = (httpx.TransportError, PeraturanGoIdRequestError)
@@ -297,16 +301,28 @@ class CatalogSync:
                     LOGGER.warning("Daftar %s gagal dibaca: %s", catalogue, error)
 
     async def _sweep(self, report: JobReport) -> None:
+        # One page budget for the whole run, shared by all types in priority
+        # order: a run stays short, and the next run continues at the checkpoint.
         budget = self._settings.pgo_sweep_max_pages
+        pages = {c: await self._state.get_checkpoint(CHECKPOINT_SOURCE, c) for c in CATALOGUE_PRIORITY}
+        if all(page == SWEEP_DONE for page in pages.values()):
+            for catalogue in CATALOGUE_PRIORITY:
+                await self._state.set_checkpoint(CHECKPOINT_SOURCE, catalogue, 1)
+                pages[catalogue] = 1
         async with self._pgo_factory() as pgo:
             for catalogue in CATALOGUE_PRIORITY:
-                page = await self._state.get_checkpoint(CHECKPOINT_SOURCE, catalogue)
+                if budget <= 0:
+                    break
+                page = pages[catalogue]
+                if page == SWEEP_DONE:
+                    continue
                 try:
-                    for _ in range(budget):
+                    while budget > 0:
+                        budget -= 1
                         items, _new = await self._upsert_page(pgo, catalogue, page, report)
                         if items == 0:
-                            # Past the last page: the next sweep starts over.
-                            await self._state.set_checkpoint(CHECKPOINT_SOURCE, catalogue, 1)
+                            # Past the last page: done for this cycle.
+                            await self._state.set_checkpoint(CHECKPOINT_SOURCE, catalogue, SWEEP_DONE)
                             report.counts["completed"] = report.counts.get("completed", 0) + 1
                             break
                         page += 1

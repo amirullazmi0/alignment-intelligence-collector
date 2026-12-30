@@ -13,7 +13,7 @@ from app.clients.alignment import AlignmentClient
 from app.clients.pdf import PdfDownloader
 from app.clients.peraturan_go_id import PeraturanGoIdClient
 from app.config import CollectorSettings
-from app.services.catalog_sync import CHECKPOINT_SOURCE, CatalogSync, regulation_document
+from app.services.catalog_sync import CHECKPOINT_SOURCE, SWEEP_DONE, CatalogSync, regulation_document
 from app.storage.catalog import CATALOGUE_PRIORITY, CatalogStore, ListedRegulation, Regulation
 from app.storage.state import StateStore
 
@@ -167,7 +167,10 @@ async def test_sync_new_reads_first_pages_of_every_type() -> None:
 
 
 async def test_sweep_walks_every_page_and_restarts_after_the_end() -> None:
+    requested: list[str] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(f"{request.url.path}?{request.url.params['page']}")
         if request.url.path == "/uu" and request.url.params["page"] in {"1", "2"}:
             return httpx.Response(200, text=_fixture("uu_page2.html"))
         return httpx.Response(200, text=EMPTY)
@@ -177,7 +180,40 @@ async def test_sweep_walks_every_page_and_restarts_after_the_end() -> None:
 
     assert report.error is None
     assert report.counts["completed"] == len(CATALOGUE_PRIORITY)
-    assert state.pages[(CHECKPOINT_SOURCE, "uu")] == 1
+    assert state.pages[(CHECKPOINT_SOURCE, "uu")] == SWEEP_DONE
+    # Every type done: the next run starts a new cycle from page 1.
+    requested.clear()
+    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state).run("sweep")
+    assert requested[0] == "/uu?1"
+    assert state.pages[(CHECKPOINT_SOURCE, "uu")] == SWEEP_DONE
+
+
+async def test_sweep_page_budget_is_shared_and_later_types_get_their_turn() -> None:
+    requested: list[str] = []
+    page_html = _fixture("uu_page2.html")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params["page"]
+        requested.append(f"{request.url.path}?{page}")
+        # Every type has 4 pages; the active pagination item names the page served.
+        served = min(int(page), 4)
+        return httpx.Response(200, text=page_html.replace('data-page="1">2<', f'data-page="{served - 1}">{served}<'))
+
+    state = MemoryCheckpoints()
+    settings = _settings(PGO_SWEEP_MAX_PAGES=3)
+    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    assert requested == ["/uu?1", "/uu?2", "/uu?3"]  # one budget for the whole run
+    assert state.pages[(CHECKPOINT_SOURCE, "uu")] == 4
+
+    requested.clear()
+    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    # UU continues at page 4, ends at 5 (served 4), and the next type starts.
+    assert requested == ["/uu?4", "/uu?5", "/perppu?1"]
+    assert state.pages[(CHECKPOINT_SOURCE, "uu")] == SWEEP_DONE
+
+    requested.clear()
+    await _sync(MemoryCatalog(), httpx.MockTransport(handler), state=state, settings=settings).run("sweep")
+    assert requested[0] == "/perppu?2"  # UU is not walked again in this cycle
 
 
 async def test_changed_status_is_stored_and_pushed_to_alignment() -> None:
