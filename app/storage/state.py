@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ..domain.models import DocumentState, SourceDocument
 from .database import Database
@@ -203,6 +203,45 @@ class StateStore:
                 await connection.fetchval(
                     "SELECT 1 FROM source_documents WHERE source_id = $1", source_id
                 )
+            )
+
+    async def retryable_due(
+        self, source_id_pattern: str, older_than_seconds: int, limit: int
+    ) -> list[str]:
+        """Ids failed for a passing reason, not touched for a while, oldest first."""
+        async with self._db.acquire() as connection:
+            rows = await connection.fetch(
+                """
+                SELECT source_id FROM source_documents
+                WHERE status = 'FAILED_RETRYABLE'::"DocumentState"
+                  AND source_id ~ $1
+                  AND updated_at < $2
+                ORDER BY updated_at
+                LIMIT $3
+                """,
+                source_id_pattern,
+                _now() - timedelta(seconds=older_than_seconds),
+                limit,
+            )
+        return [row["source_id"] for row in rows]
+
+    async def count_failed_retry(self, source_id: str, error_code: str) -> None:
+        """One more failed attempt at a retryable document; permanent at the limit."""
+        async with self._db.acquire() as connection:
+            await connection.execute(
+                """
+                UPDATE source_documents SET
+                    attempts = attempts + 1,
+                    status = CASE WHEN attempts + 1 >= $3
+                        THEN 'FAILED_PERMANENT'::"DocumentState" ELSE status END,
+                    error_code = $2,
+                    updated_at = $4
+                WHERE source_id = $1 AND status = 'FAILED_RETRYABLE'::"DocumentState"
+                """,
+                source_id,
+                error_code,
+                MAX_RETRY_ATTEMPTS,
+                _now(),
             )
 
     async def get_checkpoint(self, source: str, catalogue: str) -> int:

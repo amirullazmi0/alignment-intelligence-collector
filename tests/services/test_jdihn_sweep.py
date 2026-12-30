@@ -5,11 +5,20 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from app.clients.parsing import parse_doc_page
 from app.config import CollectorSettings
 from app.domain.identity import RegulationIdentity, same_regulation
 from app.domain.models import DocumentState, SourceDocument
-from app.services.jdihn_sweep import CHECKPOINT_SOURCE, REST_SECONDS, JdihnSweep
+from app.services.jdihn_sweep import (
+    BLOCK_START_MARGIN,
+    CHECKPOINT_SOURCE,
+    PROBE_AHEAD,
+    PROBE_OFFSETS,
+    REST_SECONDS,
+    JdihnSweep,
+)
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "jdihn_doc"
 PERBUP = (FIXTURES / "perbup_1000000.html").read_text(encoding="utf-8")
@@ -25,6 +34,14 @@ class FakeState:
         self.pages: dict[tuple[str, str], int] = {}
         self.known: set[str] = set()
         self.records: list[tuple[str, DocumentState, str | None]] = []
+        self.retryable: list[str] = []
+        self.retry_failures: list[tuple[str, str]] = []
+
+    async def retryable_due(self, _pattern: str, _older_than: int, limit: int) -> list[str]:
+        return self.retryable[:limit]
+
+    async def count_failed_retry(self, source_id: str, error_code: str) -> None:
+        self.retry_failures.append((source_id, error_code))
 
     async def get_checkpoint(self, source: str, catalogue: str) -> int:
         return self.pages.get((source, catalogue), 1)
@@ -197,7 +214,10 @@ async def test_past_the_end_it_rests_and_later_probes_after_the_last_document() 
     )
     report = await sweep.run()
     assert report.stopped == "ujung katalog"
-    assert jdihn.requested == [10_000, 25_000, 105_000]  # probes ahead, all empty
+    # Probes ahead, each at a few ids, all empty.
+    assert jdihn.requested == [
+        5_000 + step + offset for step in PROBE_AHEAD for offset in PROBE_OFFSETS
+    ]
     assert state.pages[(CHECKPOINT_SOURCE, "next")] == 3_000
 
     report = await sweep.run()
@@ -209,20 +229,50 @@ async def test_past_the_end_it_rests_and_later_probes_after_the_last_document() 
     assert jdihn.requested == [3_000, 3_001, 3_002]
 
 
-async def test_a_hole_in_the_ids_is_walked_through_not_taken_for_the_end() -> None:
+async def test_a_hole_in_the_ids_is_jumped_to_where_the_documents_start_again() -> None:
     state = FakeState()
     state.pages[(CHECKPOINT_SOURCE, "next")] = 5_000
     state.pages[(CHECKPOINT_SOURCE, "last_found")] = 2_999
-    sweep, _state, jdihn, _collector = _sweep(
-        lambda i: perbup(i) if i == 25_000 else EMPTY, state=state, JDIHN_SWEEP_IDS_PER_RUN=2
+    # Documents start again at 17_321, inside the hole the probes jump over.
+    sweep, _state, jdihn, collector = _sweep(
+        lambda i: perbup(i) if i >= 17_321 else EMPTY, state=state, JDIHN_SWEEP_IDS_PER_RUN=2
     )
     report = await sweep.run()
 
     assert report.stopped is None
-    assert jdihn.requested == [10_000, 25_000, 5_000, 5_001]
-    assert state.pages[(CHECKPOINT_SOURCE, "next")] == 5_002
-    # The probe's find is remembered, so the walk is not cut short again before it.
-    assert state.pages[(CHECKPOINT_SOURCE, "last_found")] == 25_000
+    probes = [5_000 + step + offset for step in PROBE_AHEAD[:5] for offset in PROBE_OFFSETS]
+    assert jdihn.requested[: len(probes) + 1] == [*probes, 25_000]
+    # Bisection lands near 17_321 (a probe point counts when any of its few ids holds a
+    # document); the walk resumes a margin before it, so nothing at the edge is lost.
+    walk_start = state.pages[(CHECKPOINT_SOURCE, "next")] - 2
+    assert 17_321 - 23 - BLOCK_START_MARGIN <= walk_start <= 17_321 - BLOCK_START_MARGIN
+    assert jdihn.requested[-2:] == [walk_start, walk_start + 1]
+    assert collector.sent == []  # still empty ids before the block
+    assert report.counts["skippedIds"] == walk_start - 5_000
+
+
+async def test_retryable_failures_are_tried_again_before_the_walk() -> None:
+    state = FakeState()
+    state.known = {"777"}  # recorded as FAILED_RETRYABLE by an earlier run
+    state.retryable = ["777"]
+    sweep, _state, _jdihn, collector = _sweep(perbup, state=state, JDIHN_SWEEP_IDS_PER_RUN=1)
+    report = await sweep.run()
+
+    assert [d.source_id for d in collector.sent] == ["777", "1000"]
+    assert report.counts["retry:sent"] == 1
+
+
+async def test_retries_share_the_upload_limit_and_unreadable_ones_do_not_block() -> None:
+    state = FakeState()
+    state.retryable = ["5", "6", "7"]
+    sweep, _state, _jdihn, collector = _sweep(
+        lambda i: EMPTY if i == 5 else perbup(i), state=state, MAX_UPLOADS_PER_RUN=1
+    )
+    report = await sweep.run()
+
+    assert state.retry_failures == [("5", "JDIHN_DOC_UNREADABLE")]
+    assert [d.source_id for d in collector.sent] == ["6"]  # limit reached: no walk
+    assert report.stopped == "batas kirim per run"
 
 
 async def test_unknown_page_format_stops_the_run() -> None:
@@ -274,3 +324,19 @@ def test_only_https_government_pdfs_are_registered_as_links() -> None:
     assert not is_official_pdf("http://jdih.esdm.go.id/a.pdf")
     assert not is_official_pdf("https://evil.go.id.example.com/a.pdf")
     assert not is_official_pdf(None)
+
+
+async def test_a_retry_page_that_errors_is_counted_and_the_queue_goes_on() -> None:
+    def pages(i: int) -> str:
+        if i == 5:
+            request = httpx.Request("GET", "https://jdihn.go.id/doc/5")
+            raise httpx.HTTPStatusError("404", request=request, response=httpx.Response(404))
+        return perbup(i)
+
+    state = FakeState()
+    state.retryable = ["5", "6"]
+    sweep, _state, _jdihn, collector = _sweep(pages, state=state, JDIHN_SWEEP_IDS_PER_RUN=1)
+    await sweep.run()
+
+    assert state.retry_failures == [("5", "JDIHN_DOC_UNREADABLE")]
+    assert [d.source_id for d in collector.sent] == ["6", "1000"]

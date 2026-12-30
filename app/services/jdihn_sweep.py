@@ -42,6 +42,8 @@ from .hierarchy import legal_hierarchy_label
 
 LOGGER = logging.getLogger(__name__)
 
+_JDIHN_DOWN = (httpx.TransportError, httpx.HTTPStatusError, JdihnRequestError)
+
 CHECKPOINT_SOURCE = "JDIHN_ID"
 NEXT_ID = "next"
 LAST_FOUND_ID = "last_found"
@@ -55,7 +57,17 @@ PARSE_RUNS_TO_SKIP = 3
 PARSE_FAILED_ID = "parse_failed_id"
 PARSE_FAILED_RUNS = "parse_failed_runs"
 #: Ids probed ahead of a long empty stretch, to tell a hole from the end.
-PROBE_AHEAD = (5_000, 20_000, 100_000)
+#: Dense near the walk, so a small block just past END_GAP is not jumped over.
+PROBE_AHEAD = (1_000, 2_000, 3_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 400_000)
+#: Each probe also looks a few ids past its point, since single ids inside a member's
+#: block can be empty.
+PROBE_OFFSETS = (0, 7, 23)
+#: Failed-but-retryable documents tried again per run, once they are this old.
+RETRIES_PER_RUN = 5
+RETRY_AFTER_SECONDS = 6 * 3_600
+#: The walk resumes this far before the bisected block start, since a stray empty id
+#: inside a block can mislead the bisection.
+BLOCK_START_MARGIN = 1_000
 
 
 @dataclass
@@ -64,8 +76,8 @@ class SweepReport:
     counts: dict[str, int] = field(default_factory=dict)
     stopped: str | None = None
 
-    def add(self, key: str) -> None:
-        self.counts[key] = self.counts.get(key, 0) + 1
+    def add(self, key: str, amount: int = 1) -> None:
+        self.counts[key] = self.counts.get(key, 0) + amount
 
 
 class JdihnSweep:
@@ -154,6 +166,13 @@ class JdihnSweep:
             summary = RunSummary(mode="jdihn_sweep", dry_run=False, ministry=None, source="JDIHN")
             registered = 0
             identities: dict[int, list[RegulationIdentity]] = {}
+            registered += await self._retry_failures(
+                report, jdihn, alignment, downloader, summary, identities,
+                budget=self._settings.max_uploads_per_run,
+            )
+            if registered >= self._settings.max_uploads_per_run:
+                report.stopped = "batas kirim per run"
+                return
             for _ in range(self._settings.jdihn_sweep_ids_per_run):
                 if next_id - last_found > END_GAP:
                     try:
@@ -162,9 +181,23 @@ class JdihnSweep:
                         report.stopped = f"JDIHN tidak terjangkau saat probe: {err}"
                         return
                     if ahead is not None:
-                        # A hole in the ids, not the end: keep walking through it, at
-                        # least up to the document the probe found.
-                        last_found = ahead
+                        # A hole in the ids, not the end. Holes run to 150,000 ids, so
+                        # jump to where the documents start again instead of walking it.
+                        last_empty, found = ahead
+                        try:
+                            block_start = await self._block_start(jdihn, last_empty, found)
+                        except _JDIHN_DOWN as err:
+                            report.stopped = f"JDIHN tidak terjangkau saat probe: {err}"
+                            return
+                        LOGGER.info(
+                            "Sapuan JDIHN melompati celah id %s-%s", next_id, block_start - 1
+                        )
+                        report.add(
+                            "skippedIds", max(0, block_start - BLOCK_START_MARGIN - next_id)
+                        )
+                        next_id = max(next_id, block_start - BLOCK_START_MARGIN)
+                        last_found = block_start
+                        await self._state.set_checkpoint(CHECKPOINT_SOURCE, NEXT_ID, next_id)
                         await self._state.set_checkpoint(
                             CHECKPOINT_SOURCE, LAST_FOUND_ID, last_found
                         )
@@ -226,11 +259,13 @@ class JdihnSweep:
         downloader: PdfDownloader,
         summary: RunSummary,
         identities: dict[int, list[RegulationIdentity]],
+        *,
+        retry: bool = False,
     ) -> str:
         item, heading = parsed
         if item.category.casefold() != "peraturan":
             return "notRegulation"
-        if await self._state.is_known(item.source_id):
+        if not retry and await self._state.is_known(item.source_id):
             return "known"
         document = parse_detail_page(page, item, jdihn.document_url(item.source_id), (), ())
         document = _with_heading(document, heading)
@@ -257,17 +292,91 @@ class JdihnSweep:
             return "duplicate"
         return "sent"
 
-    async def _document_ahead(self, jdihn: JdihnClient, next_id: int) -> int | None:
-        """The first probed id ahead that is not the empty shell, or None."""
+    async def _retry_failures(
+        self,
+        report: SweepReport,
+        jdihn: JdihnClient,
+        alignment: AlignmentClient,
+        downloader: PdfDownloader,
+        summary: RunSummary,
+        identities: dict[int, list[RegulationIdentity]],
+        *,
+        budget: int,
+    ) -> int:
+        """Try again a few documents whose download or upload failed for a passing reason.
+
+        The walk only moves forward, so without this a PDF host that was down once is
+        never asked again. Each retry counts as an attempt; after MAX_RETRY_ATTEMPTS the
+        state store makes the failure permanent.
+        """
+        sent = 0
+        due = await self._state.retryable_due(
+            r"^[0-9]+$", RETRY_AFTER_SECONDS, RETRIES_PER_RUN
+        )
+        for source_id in due:
+            if sent >= budget:
+                return sent
+            parsed: tuple[SearchItem, str | None] | None = None
+            try:
+                page = await jdihn.fetch_document_page(source_id)
+                parsed = parse_doc_page(page, source_id)
+            except httpx.TransportError:
+                # JDIHN may be down, or this one page may always time out: count it, so
+                # such a page turns permanent instead of holding the queue forever.
+                await self._state.count_failed_retry(source_id, "JDIHN_UNREACHABLE")
+                return sent
+            except (httpx.HTTPStatusError, JdihnRequestError, ParseError):
+                parsed = None  # this one page: an attempt, not a reason to stop
+            if parsed is None:
+                # Gone or unreadable now: count it as an attempt so it does not hold
+                # the head of the retry queue, and becomes permanent in time.
+                await self._state.count_failed_retry(source_id, "JDIHN_DOC_UNREADABLE")
+                report.add("retry:unreadable")
+                continue
+            outcome = await self._handle(
+                parsed, page, jdihn, alignment, downloader, summary, identities, retry=True
+            )
+            if outcome == "queue_full":
+                return sent
+            if outcome == "notRegulation":
+                # Reclassified at JDIHN: let it age out rather than hold the queue.
+                await self._state.count_failed_retry(source_id, "JDIHN_NOT_REGULATION")
+            report.add(f"retry:{outcome}")
+            sent += outcome == "sent"
+        return sent
+
+    async def _holds_document(self, jdihn: JdihnClient, source_id: int) -> bool:
+        try:
+            page = await jdihn.fetch_document_page(str(source_id))
+            return parse_doc_page(page, str(source_id)) is not None
+        except ParseError:
+            return True  # not the empty shell: something is there
+
+    async def _near_document(self, jdihn: JdihnClient, source_id: int) -> bool:
+        for offset in PROBE_OFFSETS:
+            if await self._holds_document(jdihn, source_id + offset):
+                return True
+        return False
+
+    async def _document_ahead(self, jdihn: JdihnClient, next_id: int) -> tuple[int, int] | None:
+        """(last empty probe, first probed id holding a document) ahead, or None."""
+        last_empty = next_id - 1
         for step in PROBE_AHEAD:
             probe = next_id + step
-            try:
-                page = await jdihn.fetch_document_page(str(probe))
-                if parse_doc_page(page, str(probe)) is not None:
-                    return probe
-            except ParseError:
-                return probe  # not the empty shell: something is there
+            if await self._near_document(jdihn, probe):
+                return last_empty, probe
+            last_empty = next_id + step + PROBE_OFFSETS[-1]
         return None
+
+    async def _block_start(self, jdihn: JdihnClient, empty: int, found: int) -> int:
+        """First id of the documents ending the hole, by bisecting (empty, found]."""
+        while found - empty > 1:
+            middle = (empty + found) // 2
+            if await self._near_document(jdihn, middle):
+                found = middle
+            else:
+                empty = middle
+        return found
 
     async def _skip_unreadable(self, source_id: int) -> bool:
         """True once the same id has failed to parse in PARSE_RUNS_TO_SKIP runs in a row."""

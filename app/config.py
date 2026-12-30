@@ -101,7 +101,7 @@ class CollectorSettings(BaseSettings):
     jdihn_sweep_enabled: bool = Field(default=True, validation_alias="JDIHN_SWEEP_ENABLED")
     #: ID yang dibaca satu run (tiap 10 menit); dengan jeda per permintaan ±5 menit.
     jdihn_sweep_ids_per_run: int = Field(
-        default=150, ge=1, le=2000, validation_alias="JDIHN_SWEEP_IDS_PER_RUN"
+        default=250, ge=1, le=2000, validation_alias="JDIHN_SWEEP_IDS_PER_RUN"
     )
     #: Sapuan berhenti mendaftarkan PDF selama antrean ingestion Alignment sepanjang ini.
     jdihn_sweep_queue_target: int = Field(
