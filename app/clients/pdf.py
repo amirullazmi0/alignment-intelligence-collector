@@ -7,7 +7,7 @@ import re
 import socket
 import ssl
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import httpx
 import truststore
@@ -47,6 +47,47 @@ def upgrade_to_https(url: str) -> str:
     return url
 
 
+#: Seconds to open a connection to a PDF host.
+CONNECT_TIMEOUT_SECONDS = 10.0
+
+_BARE_HOST = re.compile(r"^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?/", re.I)
+#: A "%" that does not start a %XX escape.
+_LONE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_URL_SAFE = "/%:@!$&'()*+,;=-._~"
+
+
+def _encode(part: str, extra_safe: str = "") -> str:
+    return quote(_LONE_PERCENT.sub("%25", part), safe=_URL_SAFE + extra_safe)
+
+
+def normalize_pdf_url(url: str) -> str:
+    """The PDF link as it can be fetched and sent to Alignment.
+
+    JDIHN lists some links without a scheme ("jdih.x.go.id/upload/a b.pdf") and many
+    with raw spaces; both used to fail as unsafe or invalid URLs. A bare host gets
+    https://, http becomes https, and characters a URL cannot hold are
+    percent-encoded (existing %XX escapes are kept).
+    """
+    url = url.strip()
+    if url.startswith("//"):
+        url = f"https:{url}"
+    elif _BARE_HOST.match(url):
+        url = f"https://{url}"
+    try:
+        url = upgrade_to_https(url)
+        parsed = urlparse(url)
+    except ValueError:
+        return url  # malformed (e.g. "https://[x/a.pdf"): validation rejects it later
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    return parsed._replace(
+        path=_encode(parsed.path),
+        params=_encode(parsed.params),
+        query=_encode(parsed.query, "?"),
+        fragment=_encode(parsed.fragment, "?"),
+    ).geturl()
+
+
 def _safe_filename(value: str) -> str:
     decoded = unquote(value).strip()
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", decoded).strip("._")
@@ -58,16 +99,28 @@ def _safe_filename(value: str) -> str:
 
 
 async def _validate_public_https_url(url: str) -> None:
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port or 443
+    except ValueError as error:
+        raise UnsafePdfUrlError("URL PDF tidak sah") from error
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise UnsafePdfUrlError("URL PDF harus HTTPS publik tanpa credential")
 
     try:
-        addresses = await asyncio.to_thread(
-            socket.getaddrinfo, parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM
+        # Bounded like the connect itself, so a host with slow DNS counts as down.
+        addresses = await asyncio.wait_for(
+            asyncio.to_thread(
+                socket.getaddrinfo, parsed.hostname, port, type=socket.SOCK_STREAM
+            ),
+            CONNECT_TIMEOUT_SECONDS,
         )
     except socket.gaierror as error:
         raise UnresolvedPdfHostError("Host PDF tidak dapat di-resolve") from error
+    except UnicodeError as error:  # a hostname IDNA cannot encode
+        raise UnsafePdfUrlError("Nama host PDF tidak sah") from error
+    except TimeoutError as error:
+        raise httpx.ConnectTimeout("Resolusi DNS host PDF melewati batas waktu") from error
 
     for address in addresses:
         ip = ipaddress.ip_address(address[4][0])
@@ -93,9 +146,15 @@ class PdfDownloader:
         self._max_pdf_bytes = max_pdf_bytes
         self._download_dir = download_dir
         self._owns_client = client is None
+        #: The URL last requested, after redirects: the host a failed connect was to.
+        self.last_url: str | None = None
         ssl_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._client = client or httpx.AsyncClient(
-            timeout=timeout_seconds,
+            # A dead host must not hold a sweep run for minutes: connecting gets less
+            # time than reading a large PDF.
+            timeout=httpx.Timeout(
+                timeout_seconds, connect=min(timeout_seconds, CONNECT_TIMEOUT_SECONDS)
+            ),
             follow_redirects=False,
             verify=ssl_context,
             headers={"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*;q=0.8"},
@@ -109,9 +168,10 @@ class PdfDownloader:
             await self._client.aclose()
 
     async def download(self, url: str, fallback_filename: str) -> DownloadedPdf:
-        current_url = upgrade_to_https(url)
+        current_url = normalize_pdf_url(url)
         for redirect_count in range(4):
-            current_url = upgrade_to_https(current_url)
+            current_url = normalize_pdf_url(current_url)
+            self.last_url = current_url
             await _validate_public_https_url(current_url)
             async with self._client.stream("GET", current_url) as response:
                 if response.status_code in {301, 302, 303, 307, 308}:

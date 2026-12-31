@@ -13,7 +13,10 @@ sequential ids (about 995000 upwards), so the sweep walks them in order:
   PDF is downloaded, and Alignment rejects any other copy of the same regulation;
 - PDFs on .go.id are registered as links (see CollectorService.process_document);
 - it fills Alignment's ingestion queue only up to JDIHN_SWEEP_QUEUE_TARGET;
-- past the last id that held a document it rests an hour between probes for new ids.
+- past the last id that held a document it rests an hour between probes for new ids;
+- a PDF host that could not be connected to is not asked again in the same run: its other
+  documents are left FAILED_RETRYABLE (PDF_HOST_DOWN, no attempt counted) for the retry
+  pass, so one dead JDIH site does not hold the walk for minutes per document.
 """
 
 from __future__ import annotations
@@ -25,13 +28,14 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
+from urllib.parse import urlparse
 
 import httpx
 
 from ..clients.alignment import AlignmentClient
 from ..clients.jdihn import JdihnClient, JdihnRequestError
 from ..clients.parsing import ParseError, _law_number, parse_detail_page, parse_doc_page
-from ..clients.pdf import PdfDownloader
+from ..clients.pdf import PdfDownloader, normalize_pdf_url
 from ..config import CollectorSettings
 from ..domain.identity import RegulationIdentity, same_regulation
 from ..domain.models import DocumentState, RunSummary, SearchItem, SourceDocument
@@ -62,8 +66,10 @@ PROBE_AHEAD = (1_000, 2_000, 3_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_
 #: Each probe also looks a few ids past its point, since single ids inside a member's
 #: block can be empty.
 PROBE_OFFSETS = (0, 7, 23)
+#: Error code of a document left for later because its PDF host was down this run.
+HOST_DOWN = "PDF_HOST_DOWN"
 #: Failed-but-retryable documents tried again per run, once they are this old.
-RETRIES_PER_RUN = 5
+RETRIES_PER_RUN = 15
 RETRY_AFTER_SECONDS = 6 * 3_600
 #: The walk resumes this far before the bisected block start, since a stray empty id
 #: inside a block can mislead the bisection.
@@ -101,6 +107,8 @@ class JdihnSweep:
         self._downloader_factory = downloader_factory or self._default_downloader
         self._clock = clock
         self._lock = asyncio.Lock()
+        #: PDF hosts (host[:port]) that failed to connect in the current run.
+        self._down_hosts: set[str] = set()
         self.last_report: SweepReport | None = None
 
     def _default_jdihn(self) -> AbstractAsyncContextManager[JdihnClient]:
@@ -150,6 +158,7 @@ class JdihnSweep:
         return default if value <= 1 else value
 
     async def _run(self, report: SweepReport) -> None:
+        self._down_hosts = set()
         start = self._settings.jdihn_sweep_start_id
         next_id = await self._checkpoint(NEXT_ID, start)
         last_found = await self._checkpoint(LAST_FOUND_ID, start - 1)
@@ -281,11 +290,28 @@ class JdihnSweep:
                 error_message="Sudah masuk lewat katalog peraturan.go.id",
             )
             return "catalogDuplicate"
+        host = _pdf_host(document.attachment_url)
+        if host and host in self._down_hosts:
+            await self._state.record(
+                document,
+                DocumentState.FAILED_RETRYABLE,
+                error_code=HOST_DOWN,
+                error_message=f"Host PDF {host} tidak terjangkau di run ini; dicoba lagi nanti",
+            )
+            return "hostDown"
         if await alignment.ingestion_queue() >= self._settings.jdihn_sweep_queue_target:
             return "queue_full"
         failed_before, duplicates_before = summary.failed, summary.duplicates
-        await self._collector.process_document(document, downloader, alignment, summary)
+        error_code = await self._collector.process_document(
+            document, downloader, alignment, summary
+        )
         # process_document records the outcome (UPLOADED, DUPLICATE, FAILED_*).
+        if error_code == "PDF_CONNECT_ERROR":
+            # The host actually connected to: a redirect may have led elsewhere.
+            last_url = getattr(downloader, "last_url", None)
+            failed_host = _pdf_host(last_url) if last_url else host
+            if failed_host:
+                self._down_hosts.add(failed_host)
         if summary.failed > failed_before:
             return "failed"
         if summary.duplicates > duplicates_before:
@@ -341,6 +367,10 @@ class JdihnSweep:
             if outcome == "notRegulation":
                 # Reclassified at JDIHN: let it age out rather than hold the queue.
                 await self._state.count_failed_retry(source_id, "JDIHN_NOT_REGULATION")
+            elif outcome == "hostDown":
+                # Its host failed earlier in this retry pass: still an attempt, so the
+                # documents of a dead site turn permanent instead of waiting forever.
+                await self._state.count_failed_retry(source_id, HOST_DOWN)
             report.add(f"retry:{outcome}")
             sent += outcome == "sent"
         return sent
@@ -406,6 +436,14 @@ class JdihnSweep:
                 document.law_year
             )
         return any(same_regulation(identity, known) for known in identities[document.law_year])
+
+
+def _pdf_host(url: str) -> str | None:
+    """Host and port of a PDF link, the unit a failed connect says is down."""
+    try:
+        return urlparse(normalize_pdf_url(url)).netloc.casefold() or None
+    except ValueError:
+        return None
 
 
 def _with_heading(document: SourceDocument, heading: str | None) -> SourceDocument:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from typing import Protocol
 from urllib.parse import urlparse
 
@@ -12,7 +13,12 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt,
 from ..clients.alignment import AlignmentClient, PermanentUploadError, RetryableUploadError
 from ..clients.jdihn import JdihnClient, JdihnRequestError, ParseError
 from ..clients.pasal import SOURCE_ID_PREFIX, PasalClient, PasalRequestError
-from ..clients.pdf import PdfDownloader, PdfDownloadError, UnresolvedPdfHostError
+from ..clients.pdf import (
+    PdfDownloader,
+    PdfDownloadError,
+    UnresolvedPdfHostError,
+    normalize_pdf_url,
+)
 from ..clients.peraturan_go_id import SOURCE_ID_PREFIX as PGO_PREFIX
 from ..clients.peraturan_go_id import SOURCE_NAME as PERATURAN_GO_ID_SOURCE_NAME
 from ..clients.peraturan_go_id import PeraturanGoIdClient, PeraturanGoIdRequestError
@@ -97,6 +103,16 @@ def _source_url(item: SearchItem, base_url: str) -> str:
     if item.source_id.startswith(SOURCE_ID_PREFIX):
         return f"https://pasal.id/api/v1/laws/{item.source_id[len(SOURCE_ID_PREFIX) :]}"
     return f"{base_url.rstrip('/')}/doc/{item.source_id}"
+
+
+def _transport_error_code(error: httpx.TransportError, downloaded: bool) -> str:
+    """PDF_CONNECT_ERROR when the PDF host could not be reached at all (the JDIHN sweep
+    then skips that host for the run); a read that broke off is PDF_NETWORK_ERROR."""
+    if downloaded:
+        return "ALIGNMENT_NETWORK_ERROR"
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "PDF_CONNECT_ERROR"
+    return "PDF_NETWORK_ERROR"
 
 
 def _pdf_filename(document: SourceDocument) -> str:
@@ -320,9 +336,12 @@ class CollectorService:
         downloader: PdfDownloader,
         alignment: AlignmentClient,
         summary: RunSummary,
-    ) -> None:
-        """Download, send to Alignment and record one document (used by the JDIHN sweep)."""
-        await self._process_document(document, downloader, alignment, summary)
+    ) -> str | None:
+        """Download, send to Alignment and record one document (used by the JDIHN sweep).
+
+        Answers the error code recorded for a failure, or None.
+        """
+        return await self._process_document(document, downloader, alignment, summary)
 
     async def _process_document(
         self,
@@ -330,9 +349,13 @@ class CollectorService:
         downloader: PdfDownloader,
         alignment: AlignmentClient,
         summary: RunSummary,
-    ) -> None:
+    ) -> str | None:
+        """The error code recorded for a failure, or None once uploaded or a duplicate."""
         if document.attachment_url is None:
             raise AssertionError("Document tidak memiliki attachment URL")
+        # The link Alignment gets is the one fetched: bare hosts and raw spaces fixed.
+        pdf_url = normalize_pdf_url(document.attachment_url)
+        document = replace(document, attachment_url=pdf_url)
         downloaded = None
         try:
             async for attempt in AsyncRetrying(
@@ -342,9 +365,7 @@ class CollectorService:
                 reraise=True,
             ):
                 with attempt:
-                    downloaded = await downloader.download(
-                        document.attachment_url, _pdf_filename(document)
-                    )
+                    downloaded = await downloader.download(pdf_url, _pdf_filename(document))
 
             if downloaded is None:
                 raise AssertionError("Download selesai tanpa file")
@@ -357,7 +378,7 @@ class CollectorService:
             ):
                 with attempt:
                     if document.source_name == PERATURAN_GO_ID_SOURCE_NAME or is_official_pdf(
-                        document.attachment_url
+                        pdf_url
                     ):
                         # An official government PDF (peraturan.go.id, a JDIH site on
                         # .go.id) stays at its source: Alignment keeps only the extracted
@@ -365,7 +386,7 @@ class CollectorService:
                         # documents. The download above only checked that the file is a
                         # real PDF and gave its hash.
                         result = await alignment.register_external(
-                            document, document.attachment_url, downloaded.sha256
+                            document, pdf_url, downloaded.sha256
                         )
                     else:
                         result = await alignment.upload(
@@ -395,8 +416,9 @@ class CollectorService:
                     document.source_id,
                     result.document_id,
                 )
+            return None
         except RetryableUploadError as error:
-            await self._fail(
+            return await self._fail(
                 document,
                 summary,
                 DocumentState.FAILED_RETRYABLE,
@@ -412,7 +434,7 @@ class CollectorService:
             # 403 is often a WAF or rate rule on JDIH sites, not a missing file; it is
             # retried like 5xx, and the attempt cap in the state store ends it.
             retryable = status_code in {403, 429} or status_code >= 500
-            await self._fail(
+            return await self._fail(
                 document,
                 summary,
                 DocumentState.FAILED_RETRYABLE if retryable else DocumentState.FAILED_PERMANENT,
@@ -421,7 +443,7 @@ class CollectorService:
                 downloaded,
             )
         except (PdfDownloadError, PermanentUploadError) as error:
-            await self._fail(
+            return await self._fail(
                 document,
                 summary,
                 DocumentState.FAILED_PERMANENT,
@@ -434,11 +456,11 @@ class CollectorService:
                 downloaded,
             )
         except httpx.TransportError as error:
-            await self._fail(
+            return await self._fail(
                 document,
                 summary,
                 DocumentState.FAILED_RETRYABLE,
-                "ALIGNMENT_NETWORK_ERROR" if downloaded else "PDF_NETWORK_ERROR",
+                _transport_error_code(error, downloaded is not None),
                 error,
                 downloaded,
             )
@@ -456,7 +478,7 @@ class CollectorService:
         error_code: str,
         error: BaseException,
         downloaded: DownloadedPdf | None,
-    ) -> None:
+    ) -> str:
         """Catat kegagalan ke state sekaligus ke log.
 
         Sebelumnya cabang except hanya menulis ke SQLite, sehingga satu-satunya jalur yang
@@ -480,3 +502,4 @@ class CollectorService:
             error_code,
             message,
         )
+        return error_code

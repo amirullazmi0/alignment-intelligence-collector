@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from app.clients.parsing import parse_doc_page
 from app.config import CollectorSettings
@@ -14,6 +15,7 @@ from app.domain.models import DocumentState, SourceDocument
 from app.services.jdihn_sweep import (
     BLOCK_START_MARGIN,
     CHECKPOINT_SOURCE,
+    HOST_DOWN,
     PROBE_AHEAD,
     PROBE_OFFSETS,
     REST_SECONDS,
@@ -88,9 +90,17 @@ class FakeAlignment:
 class FakeCollector:
     def __init__(self) -> None:
         self.sent: list[SourceDocument] = []
+        #: Error codes answered in turn; None (or running out) means uploaded.
+        self.codes: list[str | None] = []
 
-    async def process_document(self, document: SourceDocument, *_args: object) -> None:
+    async def process_document(
+        self, document: SourceDocument, _downloader: object, _alignment: object, summary: Any
+    ) -> str | None:
         self.sent.append(document)
+        code = self.codes.pop(0) if self.codes else None
+        if code:
+            summary.failed += 1
+        return code
 
 
 def _context(value: object) -> Callable[[], Any]:
@@ -340,3 +350,70 @@ async def test_a_retry_page_that_errors_is_counted_and_the_queue_goes_on() -> No
 
     assert state.retry_failures == [("5", "JDIHN_DOC_UNREADABLE")]
     assert [d.source_id for d in collector.sent] == ["6", "1000"]
+
+
+async def test_a_host_that_cannot_be_reached_is_not_asked_again_in_the_run() -> None:
+    sweep, state, _jdihn, collector = _sweep(perbup, JDIHN_SWEEP_IDS_PER_RUN=3)
+    collector.codes = ["PDF_CONNECT_ERROR"]
+    report = await sweep.run()
+
+    # Only the first document waited for the dead host; the others are left for retry.
+    assert [d.source_id for d in collector.sent] == ["1000"]
+    assert report.counts == {"failed": 1, "hostDown": 2}
+    assert state.records == [
+        ("1001", DocumentState.FAILED_RETRYABLE, HOST_DOWN),
+        ("1002", DocumentState.FAILED_RETRYABLE, HOST_DOWN),
+    ]
+    assert state.pages[(CHECKPOINT_SOURCE, "next")] == 1003
+
+    # The next run asks the host again.
+    await sweep.run()
+    assert [d.source_id for d in collector.sent] == ["1000", "1003", "1004", "1005"]
+
+
+@pytest.mark.parametrize("code", ["PDF_HTTP_404", "PDF_NETWORK_ERROR"])
+async def test_other_failures_do_not_mark_the_host_down(code: str) -> None:
+    # A read that broke off (PDF_NETWORK_ERROR) is one slow file, not a dead host.
+    sweep, state, _jdihn, collector = _sweep(perbup, JDIHN_SWEEP_IDS_PER_RUN=3)
+    collector.codes = [code]
+    report = await sweep.run()
+
+    assert len(collector.sent) == 3
+    assert report.counts == {"failed": 1, "sent": 2}
+    assert state.records == []
+
+
+async def test_retries_on_a_dead_host_each_count_an_attempt() -> None:
+    state = FakeState()
+    state.retryable = ["2000", "2001", "2002"]
+    sweep, state, _jdihn, collector = _sweep(
+        lambda i: perbup(i) if i >= 2000 else EMPTY, state=state, JDIHN_SWEEP_IDS_PER_RUN=1
+    )
+    collector.codes = ["PDF_CONNECT_ERROR"]
+    report = await sweep.run()
+
+    assert [d.source_id for d in collector.sent] == ["2000"]
+    assert report.counts == {"retry:failed": 1, "retry:hostDown": 2, "empty": 1}
+    # The first failure was counted by process_document; the skipped ones here.
+    assert state.retry_failures == [("2001", HOST_DOWN), ("2002", HOST_DOWN)]
+
+
+def test_down_hosts_are_keyed_by_host_and_port() -> None:
+    from app.services.jdihn_sweep import _pdf_host
+
+    assert _pdf_host("jdih.x.go.id/a b.pdf") == "jdih.x.go.id"
+    assert _pdf_host("https://JDIH.x.go.id:8443/a.pdf") == "jdih.x.go.id:8443"
+    assert _pdf_host("https://[bad/a.pdf") is None
+
+
+async def test_a_failed_redirect_target_does_not_mark_the_linking_host_down() -> None:
+    from types import SimpleNamespace
+
+    sweep, _state, _jdihn, collector = _sweep(perbup, JDIHN_SWEEP_IDS_PER_RUN=3)
+    sweep._downloader_factory = _context(SimpleNamespace(last_url="https://cdn.lain.go.id/a.pdf"))
+    collector.codes = ["PDF_CONNECT_ERROR"]
+    report = await sweep.run()
+
+    assert len(collector.sent) == 3
+    assert report.counts == {"failed": 1, "sent": 2}
+    assert sweep._down_hosts == {"cdn.lain.go.id"}

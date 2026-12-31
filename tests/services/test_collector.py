@@ -283,3 +283,62 @@ async def test_peraturan_go_id_is_linked_not_uploaded_and_pdf_is_deleted(
     assert alignment_paths == [expected_path]
     assert summary.uploaded == 1
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_link_sent_to_alignment_is_normalized_and_failures_answer_their_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JDIHN link with a bare host and spaces is fetched and registered as https."""
+
+    async def allow_test_host(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("app.clients.pdf._validate_public_https_url", allow_test_host)
+    fetched: list[str] = []
+    payloads: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "jdih.contoh.go.id":
+            fetched.append(str(request.url))
+            return httpx.Response(
+                200, content=b"%PDF-1.7 test", headers={"content-type": "application/pdf"}
+            )
+        if request.url.path.endswith("/v1/auth/login"):
+            return httpx.Response(200, json={"data": {"accessToken": "token"}})
+        payloads.append(request.content)
+        return httpx.Response(201, json={"data": {"documentId": "document-id"}})
+
+    document = replace(_document(), attachment_url="jdih.contoh.go.id/unggahan/PERDA 9.pdf")
+    state = RecordingStateStore()
+    service = CollectorService(_settings(), state)
+    summary = RunSummary(mode="backfill", dry_run=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        code = await service._process_document(
+            document,
+            PdfDownloader(5, 1024, http_client, tmp_path),
+            AlignmentClient("https://alignment.example/api", "a@b.test", "x", 5, http_client),
+            summary,
+        )
+
+    assert code is None
+    assert fetched == ["https://jdih.contoh.go.id/unggahan/PERDA%209.pdf"]
+    assert b"https://jdih.contoh.go.id/unggahan/PERDA%209.pdf" in payloads[0]
+
+    for error, expected in [
+        (httpx.ConnectTimeout("timeout"), "PDF_CONNECT_ERROR"),
+        (httpx.ConnectError("refused"), "PDF_CONNECT_ERROR"),
+        (httpx.ReadTimeout("slow"), "PDF_NETWORK_ERROR"),
+    ]:
+
+        async def down(_request: httpx.Request, error: Exception = error) -> httpx.Response:
+            raise error
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as http_client:
+            code = await service._process_document(
+                _document(),
+                PdfDownloader(5, 1024, http_client, tmp_path),
+                AlignmentClient("https://alignment.example/api", "a@b.test", "x", 5, http_client),
+                summary,
+            )
+        assert code == expected

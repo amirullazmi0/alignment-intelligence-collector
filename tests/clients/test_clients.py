@@ -8,7 +8,13 @@ import pytest
 
 from app.clients.alignment import AlignmentClient
 from app.clients.jdihn import JdihnClient, JdihnRequestError
-from app.clients.pdf import PdfDownloader, PdfDownloadError, UnsafePdfUrlError, upgrade_to_https
+from app.clients.pdf import (
+    PdfDownloader,
+    PdfDownloadError,
+    UnsafePdfUrlError,
+    normalize_pdf_url,
+    upgrade_to_https,
+)
 from app.config import CollectorSettings
 from app.domain.models import SourceDocument
 
@@ -256,6 +262,42 @@ def test_http_pdf_links_are_upgraded_to_https() -> None:
         == "https://peraturan.go.id/files/a.pdf"
     )
     assert upgrade_to_https("ftp://x.go.id/a.pdf") == "ftp://x.go.id/a.pdf"
+
+
+def test_pdf_links_without_scheme_or_with_spaces_are_made_fetchable() -> None:
+    assert (
+        normalize_pdf_url("jdih.muaraenimkab.go.id/upload/download/ab_Perbub 4 th 2016.pdf")
+        == "https://jdih.muaraenimkab.go.id/upload/download/ab_Perbub%204%20th%202016.pdf"
+    )
+    assert (
+        normalize_pdf_url(" https://jdih.cianjurkab.go.id/dokumen/PB-11- 2004.pdf ")
+        == "https://jdih.cianjurkab.go.id/dokumen/PB-11-%202004.pdf"
+    )
+    assert (
+        normalize_pdf_url("http://jdih.batam.go.id/a/PERDA%20NOMOR 9.pdf?v=1 2")
+        == "https://jdih.batam.go.id/a/PERDA%20NOMOR%209.pdf?v=1%202"
+    )
+    # Already valid links are left as they are.
+    assert normalize_pdf_url("https://peraturan.go.id/files/a.pdf") == (
+        "https://peraturan.go.id/files/a.pdf"
+    )
+    assert normalize_pdf_url("/relative/a.pdf") == "/relative/a.pdf"
+    assert normalize_pdf_url("https://[bad/a.pdf") == "https://[bad/a.pdf"
+    assert normalize_pdf_url("//jdih.x.go.id/a b.pdf") == "https://jdih.x.go.id/a%20b.pdf"
+    assert normalize_pdf_url("https://jdih.x.go.id/100% a.pdf#p 2") == (
+        "https://jdih.x.go.id/100%25%20a.pdf#p%202"
+    )
+
+
+@pytest.mark.asyncio
+async def test_pdf_link_with_an_invalid_port_is_rejected_not_crashing() -> None:
+    async with PdfDownloader(5, 1024) as downloader:
+        with pytest.raises(UnsafePdfUrlError):
+            await downloader.download("jdih.x.go.id:99999/a.pdf", "a.pdf")
+        with pytest.raises(UnsafePdfUrlError):
+            await downloader.download("https://[bad/a.pdf", "a.pdf")
+        with pytest.raises(UnsafePdfUrlError):
+            await downloader.download(f"https://{'a' * 70}.go.id/a.pdf", "a.pdf")
 
 
 @pytest.mark.asyncio
